@@ -1,3 +1,9 @@
+## v0.4.1 - 2026-12-01
+
+### Fixes
+- fix(deps): update notify to 9.0 and pin Rust 1.91.1
+
+
 ## v0.4.0 - 2026-12-01
 
 ### Features
