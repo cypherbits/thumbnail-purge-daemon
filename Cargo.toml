@@ -2,13 +2,13 @@
 name = "thumbnail-purge-daemon"
 version = "0.4.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.91"
 license = "MIT"
 description = "Daemon that removes GNOME thumbnails when the original file is deleted"
 
 [dependencies]
 dirs = "7.0"
-notify = "8.2"
+notify = "9.0"
 png = "0.18"
 url = "2.5"
 anyhow = "1"
