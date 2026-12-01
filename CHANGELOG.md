@@ -1,3 +1,10 @@
+## v0.4.0 - 2026-12-01
+
+### Features
+- feat: inotify watches for thumbnail cache and original directories
+- feat: initial purge and periodic sweep of orphan thumbnails
+
+
 ## v0.3.0 - 2026-09-28
 
 ### Features
