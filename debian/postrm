@@ -1,0 +1,4 @@
+#!/bin/sh
+set -e
+systemctl --global disable thumbnail-purge-daemon.service || true
+exit 0
