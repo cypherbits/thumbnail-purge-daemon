@@ -1,124 +1,109 @@
-use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::sync::mpsc::channel;
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::fs;
-use ini::Ini;
-use mime_guess::get_mime_extensions_str;
+use anyhow::Result;
+use log::{info, warn};
+use std::env;
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+use thumbnail_purge_daemon::{self as tpd, Config};
 
-/// Calculates the MD5 hash of the file URI as GNOME does
-fn compute_thumbnail_hash(path: &Path) -> String {
-    let uri = format!("file://{}", path.to_string_lossy());
-    format!("{:x}", md5::compute(uri))
+struct Args {
+    purge_on_start: bool,
+    dry_run: bool,
+    once: bool,
+    interval: u64,
+    cache_dir: Option<PathBuf>,
 }
 
-/// Removes the thumbnails corresponding to the given file
-fn purge_thumbnail(hash: &str, cache_dir: &Path) {
-    for size in &["normal", "large"] {
-        let thumb_path = cache_dir.join(size).join(format!("{}.png", hash));
-        if thumb_path.exists() {
-            match fs::remove_file(&thumb_path) {
-                Ok(_) => println!("Removed thumbnail: {}", thumb_path.display()),
-                Err(e) => eprintln!("Failed to remove thumbnail {}: {}", thumb_path.display(), e),
+fn parse_args() -> Args {
+    let mut args = Args {
+        purge_on_start: false,
+        dry_run: false,
+        once: false,
+        interval: 60,
+        cache_dir: None,
+    };
+    let mut iter = env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--purge-on-start" => args.purge_on_start = true,
+            "--no-purge-on-start" => args.purge_on_start = false,
+            "--dry-run" => args.dry_run = true,
+            "--once" => args.once = true,
+            "--interval" => {
+                if let Some(v) = iter.next() {
+                    args.interval = v.parse().unwrap_or(60);
+                }
+            }
+            "--cache-dir" => {
+                if let Some(v) = iter.next() {
+                    args.cache_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+            }
+            _ => {
+                eprintln!("Unknown argument: {}", arg);
+                print_help();
+                std::process::exit(2);
             }
         }
     }
+    args
 }
 
-/// Checks if an extension is among those supported by thumbnailers
-fn is_thumbnail_candidate(path: &Path, valid_exts: &HashSet<String>) -> bool {
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        valid_exts.contains(&ext.to_lowercase())
-    } else {
-        false
-    }
-}
-
-/// Handles a deleted file: purges its thumbnail if applicable
-fn handle_deleted(path: &Path, cache_dir: &Path) {
-    let hash = compute_thumbnail_hash(path);
-    purge_thumbnail(&hash, cache_dir);
-}
-
-/// Checks if a path is inside the thumbnail cache directory
-fn is_in_thumbnail_cache(path: &Path, cache_dir: &Path) -> bool {
-    path.starts_with(cache_dir)
-}
-
-/// Reads installed thumbnailers and extracts supported extensions
-fn collect_supported_extensions() -> HashSet<String> {
-    let mut extensions = HashSet::new();
-
-    let dirs = vec![
-        PathBuf::from("/usr/share/thumbnailers"),
-        dirs::data_dir().unwrap_or_default().join("thumbnailers"),
-    ];
-
-    for dir in dirs {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("thumbnailer") {
-                    continue;
-                }
-
-                if let Ok(conf) = Ini::load_from_file(&path) {
-                    if let Some(section) = conf.section(Some("Thumbnailer Entry")) {
-                        if let Some(mime_list) = section.get("MimeType") {
-                            for mime in mime_list.split(';').filter(|s| !s.is_empty()) {
-                                if let Some(exts) = get_mime_extensions_str(mime) {
-                                    for ext in exts {
-                                        extensions.insert(ext.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    extensions
-}
-
-fn main() -> notify::Result<()> {
-    let home_dir = dirs::home_dir().expect("Could not find home directory");
-    let cache_dir = home_dir.join(".cache").join("thumbnails");
-
-    let valid_extensions = collect_supported_extensions();
-
+fn print_help() {
     println!(
-        "Extensions being watched for thumbnail cleanup: {}",
-        valid_extensions.iter().map(|ext| format!(".{}", ext)).collect::<Vec<_>>().join(", ")
+        "thumbnail-purge-daemon [OPTIONS]\n\
+         \n\
+         Options:\n\
+         --purge-on-start     Purge orphan thumbnails at startup\n\
+         --no-purge-on-start  Do not purge at startup\n\
+         --once               Run one sweep and exit\n\
+         --dry-run            Log actions without deleting\n\
+         --interval <secs>    Sweep interval (0 disables periodic sweep)\n\
+         --cache-dir <path>   Override thumbnail cache root\n\
+         -h, --help           Show this help"
     );
+}
 
+fn main() -> Result<()> {
+    env_logger::init();
 
-    let (tx, rx) = channel();
-    let mut watcher = RecommendedWatcher::new(tx, Config::default())?;
+    let args = parse_args();
 
-    println!("Thumbnail purge daemon running. Watching {}", home_dir.display());
-    watcher.watch(&home_dir, RecursiveMode::Recursive)?;
+    let mut cfg = Config::from_env()?;
+    if let Some(cd) = args.cache_dir {
+        cfg.cache_dir = cd;
+    }
+    cfg.dry_run = args.dry_run;
+
+    if args.purge_on_start || args.once {
+        match tpd::sweep_once(&cfg, args.dry_run) {
+            Ok(n) => info!("Initial sweep removed {} thumbnails", n),
+            Err(e) => warn!("Initial sweep error: {}", e),
+        }
+    }
+
+    if args.once {
+        return Ok(());
+    }
+
+    // Periodic sweep loop
+    if args.interval == 0 {
+        // No periodic sweep, just wait forever
+        loop {
+            thread::sleep(Duration::from_secs(3600));
+        }
+    }
 
     loop {
-        match rx.recv() {
-            Ok(Ok(event)) => {
-                if matches!(
-                    event.kind,
-                    EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
-                ) {
-                    for path in event.paths {
-                        if is_in_thumbnail_cache(&path, &cache_dir) {
-                            continue;
-                        }
-                        if is_thumbnail_candidate(&path, &valid_extensions) {
-                            handle_deleted(&path, &cache_dir);
-                        }
-                    }
-                }
-            }
-            Ok(Err(e)) => eprintln!("Watcher error: {:?}", e),
-            Err(e) => eprintln!("Channel receive error: {:?}", e),
+        thread::sleep(Duration::from_secs(args.interval));
+        match tpd::sweep_once(&cfg, args.dry_run) {
+            Ok(n) if n > 0 => info!("Sweep removed {} thumbnails", n),
+            Ok(_) => {}
+            Err(e) => warn!("Sweep error: {}", e),
         }
     }
 }

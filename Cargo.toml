@@ -2,14 +2,18 @@
 name = "thumbnail-purge-daemon"
 version = "0.3.0"
 edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Daemon that removes GNOME thumbnails when the original file is deleted"
 
 [dependencies]
-notify = "8.2"
-md5 = "0.8.1"
 dirs = "7.0"
-mime_guess = "2.0"
-rust-ini = "0.21.3"
-
+png = "0.18"
+url = "2.5"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+libc = "0.2"
 
 # Debug profile (development) with maximum optimizations
 [profile.dev]
@@ -36,8 +40,11 @@ strip = "symbols"        # Strip symbols from the final binary
 
 [package.metadata.deb]
 assets = [
-    ["target/release/thumbnail-purge-daemon", "usr/local/bin/", "755"],
-    ["debian/thumbnail-purge-daemon.service", "lib/systemd/system/", "644"]
+    ["target/release/thumbnail-purge-daemon", "usr/bin/", "755"],
+    ["debian/thumbnail-purge-daemon.service", "usr/lib/systemd/user/", "644"]
 ]
 maintainer = "cypherbits <cypherbits@localhost>"
 maintainer-scripts = "debian"
+
+[dev-dependencies]
+tempfile = "3"
