@@ -67,41 +67,46 @@ pub fn read_thumb_uri(path: &Path) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Scan a single directory for thumbnail entries.
+pub fn scan_single_dir(dir: &Path) -> Result<Vec<ThumbEntry>> {
+    let mut entries = Vec::new();
+    let read_dir = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return Ok(entries),
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n,
+            None => continue,
+        };
+        if !is_thumbnail_filename(name) {
+            continue;
+        }
+        if meta.len() > 16 * 1024 * 1024 {
+            continue;
+        }
+        let uri = read_thumb_uri(&path).ok().flatten();
+        entries.push(ThumbEntry {
+            path,
+            original_uri: uri,
+        });
+    }
+    Ok(entries)
+}
+
 /// Scan the cache directories for thumbnail entries.
 pub fn scan(cache_root: &Path) -> Result<Vec<ThumbEntry>> {
     let mut entries = Vec::new();
     for dir in cache_dirs(cache_root) {
-        let read_dir = match fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(_) => continue,
-        };
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            // Only regular files, no symlinks
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if !meta.is_file() || meta.file_type().is_symlink() {
-                continue;
-            }
-            let name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n,
-                None => continue,
-            };
-            if !is_thumbnail_filename(name) {
-                continue;
-            }
-            // Cap file size
-            if meta.len() > 16 * 1024 * 1024 {
-                continue;
-            }
-            let uri = read_thumb_uri(&path).ok().flatten();
-            entries.push(ThumbEntry {
-                path,
-                original_uri: uri,
-            });
-        }
+        entries.extend(scan_single_dir(&dir)?);
     }
     Ok(entries)
 }

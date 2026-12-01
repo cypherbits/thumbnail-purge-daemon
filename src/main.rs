@@ -2,9 +2,7 @@ use anyhow::Result;
 use log::{info, warn};
 use std::env;
 use std::path::PathBuf;
-use std::thread;
-use std::time::Duration;
-use thumbnail_purge_daemon::{self as tpd, Config};
+use thumbnail_purge_daemon::{self as tpd, Config, Daemon};
 
 struct Args {
     purge_on_start: bool,
@@ -12,6 +10,7 @@ struct Args {
     once: bool,
     interval: u64,
     cache_dir: Option<PathBuf>,
+    no_watch: bool,
 }
 
 fn parse_args() -> Args {
@@ -21,6 +20,7 @@ fn parse_args() -> Args {
         once: false,
         interval: 60,
         cache_dir: None,
+        no_watch: false,
     };
     let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
@@ -29,6 +29,7 @@ fn parse_args() -> Args {
             "--no-purge-on-start" => args.purge_on_start = false,
             "--dry-run" => args.dry_run = true,
             "--once" => args.once = true,
+            "--no-watch" => args.no_watch = true,
             "--interval" => {
                 if let Some(v) = iter.next() {
                     args.interval = v.parse().unwrap_or(60);
@@ -64,6 +65,7 @@ fn print_help() {
          --dry-run            Log actions without deleting\n\
          --interval <secs>    Sweep interval (0 disables periodic sweep)\n\
          --cache-dir <path>   Override thumbnail cache root\n\
+         --no-watch           Disable inotify watches (sweep only)\n\
          -h, --help           Show this help"
     );
 }
@@ -79,31 +81,35 @@ fn main() -> Result<()> {
     }
     cfg.dry_run = args.dry_run;
 
-    if args.purge_on_start || args.once {
-        match tpd::sweep_once(&cfg, args.dry_run) {
-            Ok(n) => info!("Initial sweep removed {} thumbnails", n),
-            Err(e) => warn!("Initial sweep error: {}", e),
-        }
-    }
-
     if args.once {
+        match tpd::sweep_once(&cfg, args.dry_run) {
+            Ok(n) => info!("Sweep removed {} thumbnails", n),
+            Err(e) => warn!("Sweep error: {}", e),
+        }
         return Ok(());
     }
 
-    // Periodic sweep loop
-    if args.interval == 0 {
-        // No periodic sweep, just wait forever
+    // If no-watch, fall back to simple loop
+    if args.no_watch {
+        info!("Thumbnail purge daemon running (sweep only, interval {}s)", args.interval);
+        if args.purge_on_start {
+            match tpd::sweep_once(&cfg, args.dry_run) {
+                Ok(n) => info!("Initial sweep removed {} thumbnails", n),
+                Err(e) => warn!("Initial sweep error: {}", e),
+            }
+        }
+        let interval = if args.interval == 0 { 3600 } else { args.interval };
         loop {
-            thread::sleep(Duration::from_secs(3600));
+            std::thread::sleep(std::time::Duration::from_secs(interval));
+            match tpd::sweep_once(&cfg, args.dry_run) {
+                Ok(n) if n > 0 => info!("Sweep removed {} thumbnails", n),
+                Ok(_) => {}
+                Err(e) => warn!("Sweep error: {}", e),
+            }
         }
     }
 
-    loop {
-        thread::sleep(Duration::from_secs(args.interval));
-        match tpd::sweep_once(&cfg, args.dry_run) {
-            Ok(n) if n > 0 => info!("Sweep removed {} thumbnails", n),
-            Ok(_) => {}
-            Err(e) => warn!("Sweep error: {}", e),
-        }
-    }
+    let mut daemon = Daemon::new(cfg, args.purge_on_start, args.dry_run, args.interval);
+    daemon.run();
+    Ok(())
 }

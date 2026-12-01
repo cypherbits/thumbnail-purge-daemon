@@ -4,8 +4,12 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 pub mod cache;
+pub mod daemon;
 pub mod sweep;
 pub mod uri;
+pub mod watch;
+
+pub use daemon::Daemon;
 
 /// Configuration for the daemon.
 #[derive(Debug, Clone)]

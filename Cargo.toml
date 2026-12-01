@@ -8,6 +8,7 @@ description = "Daemon that removes GNOME thumbnails when the original file is de
 
 [dependencies]
 dirs = "7.0"
+notify = "8.2"
 png = "0.18"
 url = "2.5"
 anyhow = "1"
