@@ -51,7 +51,7 @@ thumbnail-purge-daemon --dry-run --once
 - `--cache-dir <path>`: override thumbnail cache root
 
 ## Requirements
-- Rust (https://www.rust-lang.org/tools/install)
+- Rust 1.91 o superior (toolchain fijado en 1.91.1 mediante `rust-toolchain.toml`)
 - Linux with GNOME
 
 ## Contributing
