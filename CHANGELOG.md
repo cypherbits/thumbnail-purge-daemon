@@ -1,3 +1,9 @@
+## v0.4.9 - 2026-12-02
+
+### Fixes
+- fix: add CI and run checks before releases
+
+
 ## v0.4.8 - 2026-12-02
 
 ### Fixes
