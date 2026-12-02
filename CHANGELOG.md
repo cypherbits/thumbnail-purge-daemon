@@ -1,3 +1,9 @@
+## v0.4.12 - 2026-12-02
+
+### Fixes
+- fix: support more Thumb::URI chunks and non-UTF-8 mount points
+
+
 ## v0.4.11 - 2026-12-02
 
 ### Fixes
