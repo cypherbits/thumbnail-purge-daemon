@@ -23,7 +23,7 @@ cargo deb --no-build
 sudo dpkg -i target/debian/*.deb
 ```
 
-The service is enabled for all users on install. Users may need to log out and back in for it to start.
+The service is enabled for all users on install. Users may need to log out and back in for it to start. The manual install only copies the binary; the user service is included in the Debian package.
 
 ## Usage
 
@@ -37,6 +37,8 @@ Run as a daemon:
 thumbnail-purge-daemon --purge-on-start --interval 900
 ```
 
+The periodic sweep always removes orphans; `--purge-on-start` only controls the immediate startup pass.
+
 Dry run:
 ```sh
 thumbnail-purge-daemon --dry-run --once
@@ -49,13 +51,15 @@ Logs go to stderr at `info` level by default. Use `RUST_LOG=debug` for more deta
 - `--no-purge-on-start`: do not purge at startup
 - `--once`: run one sweep and exit
 - `--dry-run`: log actions without deleting
-- `--interval <secs>`: sweep interval (0 currently uses a 1-hour fallback)
+- `--interval <secs>`: sweep interval (0 uses a 1-hour fallback)
 - `--cache-dir <path>`: override thumbnail cache root
 - `--no-watch`: disable inotify watches (periodic sweep only)
 
 ## Requirements
 - Rust 1.91 or newer (toolchain pinned to 1.91.1 in `rust-toolchain.toml`)
 - Linux with GNOME
+
+When running as a systemd user service, `XDG_CACHE_HOME` must be set in the user manager environment (for example with `systemctl --user set-environment`); variables exported only in a shell profile are not inherited.
 
 ## Contributing
 Contributions are welcome! Please open an issue or pull request for suggestions or improvements.

@@ -13,6 +13,14 @@ struct Args {
     no_watch: bool,
 }
 
+const MAX_INTERVAL_SECONDS: u64 = 31_536_000; // one year
+
+fn arg_error(message: &str) -> ! {
+    eprintln!("Error: {message}");
+    print_help();
+    std::process::exit(2);
+}
+
 fn parse_args() -> Args {
     let mut args = Args {
         purge_on_start: false,
@@ -31,14 +39,24 @@ fn parse_args() -> Args {
             "--once" => args.once = true,
             "--no-watch" => args.no_watch = true,
             "--interval" => {
-                if let Some(v) = iter.next() {
-                    args.interval = v.parse().unwrap_or(60);
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| arg_error("--interval requires a value"));
+                args.interval = value
+                    .parse()
+                    .unwrap_or_else(|_| arg_error(&format!("invalid --interval value: {value}")));
+                if args.interval > MAX_INTERVAL_SECONDS {
+                    arg_error("--interval is too large (maximum one year)");
                 }
             }
             "--cache-dir" => {
-                if let Some(v) = iter.next() {
-                    args.cache_dir = Some(PathBuf::from(v));
+                let value = iter
+                    .next()
+                    .unwrap_or_else(|| arg_error("--cache-dir requires a value"));
+                if value.is_empty() {
+                    arg_error("--cache-dir cannot be empty");
                 }
+                args.cache_dir = Some(PathBuf::from(value));
             }
             "--help" | "-h" => {
                 print_help();
@@ -63,7 +81,7 @@ fn print_help() {
          --no-purge-on-start  Do not purge at startup\n\
          --once               Run one sweep and exit\n\
          --dry-run            Log actions without deleting\n\
-         --interval <secs>    Sweep interval (0 disables periodic sweep)\n\
+         --interval <secs>    Sweep interval (0 uses a 3600s fallback)\n\
          --cache-dir <path>   Override thumbnail cache root\n\
          --no-watch           Disable inotify watches (sweep only)\n\
          -h, --help           Show this help"
@@ -79,7 +97,6 @@ fn main() -> Result<()> {
     if let Some(cd) = args.cache_dir {
         cfg.cache_dir = cd;
     }
-    cfg.dry_run = args.dry_run;
 
     if args.once {
         let removed = tpd::sweep_once(&cfg, args.dry_run)?;
@@ -93,7 +110,11 @@ fn main() -> Result<()> {
 
     // If no-watch, fall back to simple loop
     if args.no_watch {
-        info!("Thumbnail purge daemon running (sweep only, interval {}s)", args.interval);
+        let interval = tpd::effective_interval(args.interval);
+        info!(
+            "Thumbnail purge daemon running (sweep only, interval {}s)",
+            interval
+        );
         if args.purge_on_start {
             match tpd::sweep_once(&cfg, args.dry_run) {
                 Ok(n) if args.dry_run => info!("Would remove {} thumbnail(s) at startup", n),
@@ -101,7 +122,6 @@ fn main() -> Result<()> {
                 Err(e) => warn!("Initial sweep error: {}", e),
             }
         }
-        let interval = if args.interval == 0 { 3600 } else { args.interval };
         loop {
             std::thread::sleep(std::time::Duration::from_secs(interval));
             match tpd::sweep_once(&cfg, args.dry_run) {

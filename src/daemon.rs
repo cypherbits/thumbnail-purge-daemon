@@ -42,7 +42,11 @@ impl Daemon {
 
     /// Run the daemon event loop.
     pub fn run(&mut self) -> anyhow::Result<()> {
-        info!("Thumbnail purge daemon running (interval {}s)", self.interval);
+        let interval = Duration::from_secs(crate::effective_interval(self.interval));
+        info!(
+            "Thumbnail purge daemon running (interval {}s)",
+            interval.as_secs()
+        );
         let (tx, rx) = channel();
         let watcher = match RecommendedWatcher::new(tx, watcher_config()) {
             Ok(w) => w,
@@ -62,11 +66,6 @@ impl Daemon {
         self.initial_scan(&mut watch_set, self.purge_on_start);
 
         // 3. Event loop
-        let interval = if self.interval == 0 {
-            Duration::from_secs(3600)
-        } else {
-            Duration::from_secs(self.interval)
-        };
         let mut next_sweep = Instant::now() + interval;
 
         loop {
@@ -94,11 +93,7 @@ impl Daemon {
     }
 
     fn run_sweep_only(&mut self) {
-        let interval = if self.interval == 0 {
-            3600
-        } else {
-            self.interval
-        };
+        let interval = crate::effective_interval(self.interval);
         loop {
             if let Err(e) = sweep::run(&self.cfg, self.dry_run) {
                 warn!("sweep error: {}", e);
@@ -675,7 +670,6 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let cfg = Config {
             cache_dir: tmp.path().join("cache"),
-            dry_run: false,
         };
         let mut daemon = Daemon::new(cfg, false, false, 60);
 
@@ -742,7 +736,6 @@ mod tests {
         let mut ws = WatchSet::new(watcher);
         let cfg = Config {
             cache_dir: cache,
-            dry_run: false,
         };
         let mut daemon = Daemon::new(cfg, false, false, 60);
 
@@ -759,7 +752,6 @@ mod tests {
         let cache = tmp.path().join("cache");
         let cfg = Config {
             cache_dir: cache,
-            dry_run: true,
         };
         let mut daemon = Daemon::new(cfg, false, true, 60);
 
