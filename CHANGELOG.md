@@ -1,3 +1,9 @@
+## v0.4.4 - 2026-12-02
+
+### Fixes
+- fix: keep watches in sync and survive transient cache loss
+
+
 ## v0.4.3 - 2026-12-02
 
 ### Fixes
