@@ -17,6 +17,25 @@ fn make_png_with_uri(path: &Path, uri: &str) {
     writer.finish().unwrap();
 }
 
+fn make_png_with_text_chunk(path: &Path, keyword: &str, text: &str, compressed: bool) {
+    use png::Encoder;
+    let file = fs::File::create(path).unwrap();
+    let w = std::io::BufWriter::new(file);
+    let mut enc = Encoder::new(w, 1, 1);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    if compressed {
+        enc.add_ztxt_chunk(keyword.to_string(), text.to_string())
+            .unwrap();
+    } else {
+        enc.add_itxt_chunk(keyword.to_string(), text.to_string())
+            .unwrap();
+    }
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(&[0u8, 0, 0, 0]).unwrap();
+    writer.finish().unwrap();
+}
+
 fn cache_root(tmp: &TempDir) -> PathBuf {
     tmp.path().join("cache").join("thumbnails")
 }
@@ -205,6 +224,25 @@ fn read_thumb_uri_works() {
     assert_eq!(
         tpd::read_thumb_uri(&p).unwrap(),
         Some("file:///tmp/x.jpg".to_string())
+    );
+}
+
+#[test]
+fn read_thumb_uri_supports_ztxt_and_itxt() {
+    let tmp = TempDir::new().unwrap();
+
+    let ztxt = tmp.path().join("ztxt.png");
+    make_png_with_text_chunk(&ztxt, "Thumb::URI", "file:///tmp/z.jpg", true);
+    assert_eq!(
+        tpd::read_thumb_uri(&ztxt).unwrap(),
+        Some("file:///tmp/z.jpg".to_string())
+    );
+
+    let itxt = tmp.path().join("itxt.png");
+    make_png_with_text_chunk(&itxt, "Thumb::URI", "file:///tmp/i.jpg", false);
+    assert_eq!(
+        tpd::read_thumb_uri(&itxt).unwrap(),
+        Some("file:///tmp/i.jpg".to_string())
     );
 }
 

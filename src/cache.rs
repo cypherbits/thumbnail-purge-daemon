@@ -62,8 +62,23 @@ pub fn read_thumb_uri(path: &Path) -> Result<Option<String>> {
     let info = reader.info();
     for chunk in &info.uncompressed_latin1_text {
         if chunk.keyword == "Thumb::URI" {
-            let text = chunk.text.clone();
-            return Ok(Some(text));
+            return Ok(Some(chunk.text.clone()));
+        }
+    }
+    for chunk in &info.utf8_text {
+        if chunk.keyword == "Thumb::URI" {
+            return chunk
+                .get_text()
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("decode iTXt Thumb::URI: {e}"));
+        }
+    }
+    for chunk in &info.compressed_latin1_text {
+        if chunk.keyword == "Thumb::URI" {
+            return chunk
+                .get_text()
+                .map(Some)
+                .map_err(|e| anyhow::anyhow!("decode zTXt Thumb::URI: {e}"));
         }
     }
     Ok(None)

@@ -82,29 +82,39 @@ fn read_mount_points() -> Vec<PathBuf> {
 }
 
 fn decode_mount_point(s: &str) -> PathBuf {
-    // Decode \040 (space), \011 (tab), \012 (newline), \134 (backslash)
-    let mut result = String::new();
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            // read 3 octal digits
-            let mut oct = String::new();
-            for _ in 0..3 {
-                if let Some(d) = chars.next() {
-                    oct.push(d);
-                }
-            }
-            if let Ok(b) = u8::from_str_radix(&oct, 8) {
-                result.push(b as char);
-            } else {
-                result.push('\\');
-                result.push_str(&oct);
-            }
-        } else {
-            result.push(c);
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    // Decode \040 (space), \011 (tab), \012 (newline), \134 (backslash) and
+    // any other octal escape as raw bytes, preserving non-UTF-8 paths.
+    let mut bytes = Vec::with_capacity(s.len());
+    let mut iter = s.bytes();
+    while let Some(b) = iter.next() {
+        if b != b'\\' {
+            bytes.push(b);
+            continue;
         }
+        let mut oct = [0u8; 3];
+        let mut count = 0;
+        while count < oct.len() {
+            match iter.next() {
+                Some(d) => {
+                    oct[count] = d;
+                    count += 1;
+                }
+                None => break,
+            }
+        }
+        if count == 3 {
+            if let Ok(value) = u8::from_str_radix(std::str::from_utf8(&oct).unwrap_or(""), 8) {
+                bytes.push(value);
+                continue;
+            }
+        }
+        bytes.push(b'\\');
+        bytes.extend_from_slice(&oct[..count]);
     }
-    PathBuf::from(result)
+    PathBuf::from(OsString::from_vec(bytes))
 }
 
 /// Remove a thumbnail file safely: only if it's directly under cache_root,
@@ -279,5 +289,18 @@ mod tests {
             PathBuf::from("/mnt/usb"),
         ];
         assert!(is_mounted_with(Path::new("/mnt/usb/file"), &mounts));
+    }
+
+    #[test]
+    fn decode_mount_point_handles_escapes_and_non_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        assert_eq!(
+            decode_mount_point("/run/media/My\\040Disk"),
+            PathBuf::from("/run/media/My Disk")
+        );
+        let expected = PathBuf::from(OsString::from_vec(b"/tmp/\xff".to_vec()));
+        assert_eq!(decode_mount_point("/tmp/\\377"), expected);
     }
 }
