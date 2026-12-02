@@ -3,13 +3,12 @@ use crate::sweep;
 use crate::uri;
 use crate::watch::WatchSet;
 use crate::{Config, is_thumbnail_filename};
-use log::{info, warn};
+use log::{debug, info, warn};
 use notify::event::{AccessKind, AccessMode, ModifyKind};
 use notify::{
     Config as NotifyConfig, Event, EventKind, EventKindMask, RecommendedWatcher, Watcher,
 };
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -113,79 +112,72 @@ impl Daemon {
 
     fn add_cache_watches(&mut self, ws: &mut WatchSet) {
         let root = self.cache_root();
-        // watch the thumbnails root to detect size dir creation
         if root.is_dir() {
+            // watch the thumbnails root to detect size dir creation
             ws.add(&root);
-        }
-        for dir in cache::cache_dirs(&root) {
-            ws.add(&dir);
-        }
-        // watch fail root for app dirs
-        let fail_root = root.join("fail");
-        if fail_root.is_dir() {
-            ws.add(&fail_root);
-            if let Ok(entries) = fs::read_dir(&fail_root) {
-                for e in entries.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        ws.add(&p);
-                    }
-                }
+            // cache_dirs includes the size dirs and every fail/* app dir
+            for dir in cache::cache_dirs(&root) {
+                ws.add(&dir);
+            }
+            // watch fail root for new app dirs
+            let fail_root = root.join("fail");
+            if fail_root.is_dir() {
+                ws.add(&fail_root);
+            }
+        } else if let Some(parent) = root.parent() {
+            // Watch the cache parent so the daemon notices the cache root
+            // being recreated after a cleanup.
+            if parent.is_dir() {
+                ws.add(parent);
             }
         }
     }
 
     fn initial_scan(&mut self, ws: &mut WatchSet, purge: bool) {
-        // Add cache watches already done. Now scan.
-        for dir in cache::cache_dirs(&self.cache_root()) {
-            self.scan_cache_dir(&dir, ws, purge);
-        }
-        // Also scan fail root subdirs
-        let fail_root = self.cache_root().join("fail");
-        if let Ok(entries) = fs::read_dir(&fail_root) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    self.scan_cache_dir(&p, ws, purge);
-                }
+        // Cache watches were added before this scan to close the race.
+        let root = self.cache_root();
+        for dir in cache::cache_dirs(&root) {
+            if let Err(e) = self.scan_cache_dir(&dir, ws, purge) {
+                warn!("initial scan: could not scan {}: {}", dir.display(), e);
             }
         }
+        let desired = self.desired_watches();
+        ws.sync(&desired);
     }
 
-    fn scan_cache_dir(&mut self, dir: &Path, ws: &mut WatchSet, purge: bool) {
-        let entries = match cache::scan_single_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
-        };
+    fn scan_cache_dir(
+        &mut self,
+        dir: &Path,
+        ws: &mut WatchSet,
+        purge: bool,
+    ) -> anyhow::Result<()> {
+        let entries = cache::scan_single_dir(dir)?;
         for entry in entries {
-            // Add watch to parent dir first (to close race)
-            if let Some(uri) = &entry.original_uri {
-                if let Ok(orig) = uri::decode(uri) {
-                    let parent = orig.parent().map(|p| p.to_path_buf());
-                    if let Some(p) = parent {
-                        ws.add(&p);
+            let Some(uri) = &entry.original_uri else {
+                continue;
+            };
+            let orig = match uri::decode(uri) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            match sweep::is_path_gone_safely(&orig) {
+                sweep::GoneStatus::Gone => {
+                    if purge && !self.dry_run {
+                        let _ = sweep::remove_thumbnail(&entry.path, &self.cache_root());
+                    } else if purge && self.dry_run {
+                        info!("Would remove thumbnail: {}", entry.path.display());
                     }
-                    // Now check existence
-                    match sweep::is_path_gone_safely(&orig) {
-                        sweep::GoneStatus::Gone => {
-                            if purge && !self.dry_run {
-                                let _ = sweep::remove_thumbnail(&entry.path, &self.cache_root());
-                            } else if purge && self.dry_run {
-                                info!("Would remove thumbnail: {}", entry.path.display());
-                            }
-                            // don't index orphans
-                        }
-                        sweep::GoneStatus::Exists => {
-                            self.index_insert(orig, entry.path.clone());
-                        }
-                        sweep::GoneStatus::Unknown => {
-                            // keep but don't watch parent? keep index
-                            self.index_insert(orig, entry.path.clone());
-                        }
+                    // Don't index or watch orphan originals.
+                }
+                sweep::GoneStatus::Exists | sweep::GoneStatus::Unknown => {
+                    if let Some(parent) = orig.parent() {
+                        ws.add(parent);
                     }
+                    self.index_insert(orig, entry.path);
                 }
             }
         }
+        Ok(())
     }
 
     fn index_insert(&mut self, original: PathBuf, thumb: PathBuf) {
@@ -266,27 +258,54 @@ impl Daemon {
 
     fn handle_cache_event(&mut self, ws: &mut WatchSet, path: &Path, kind: &EventKind) {
         let root = self.cache_root();
-        // Cache root or fail root: directory creation -> add watch
-        if path == root || path == root.join("fail") {
+        let fail_root = root.join("fail");
+
+        // Cache root or fail root itself.
+        if path == root || path == fail_root {
             if path.is_dir() {
-                ws.add(path);
+                self.add_cache_watches(ws);
+                for dir in cache::cache_dirs(&root) {
+                    if let Err(e) = self.scan_cache_dir(&dir, ws, true) {
+                        warn!("cache scan: could not scan {}: {}", dir.display(), e);
+                    }
+                }
+                let desired = self.desired_watches();
+                ws.sync(&desired);
+            } else {
+                // The directory may be temporarily unavailable (unmount,
+                // network home). Keep the index; the next successful sweep
+                // rebuilds it. Only drop the watch.
+                ws.remove(path);
+                let desired = self.desired_watches();
+                ws.sync(&desired);
             }
-            self.scan_cache_dir_into_index(path, ws, true);
             return;
         }
-        // A size/app dir itself
-        let is_size_dir = cache::cache_dirs(&root).iter().any(|d| d == path);
-        let is_app_dir = path.parent() == Some(&root.join("fail")) && path.is_dir();
+
+        // A size dir or a fail/<app> dir.
+        let is_size_dir = path.parent() == Some(root.as_path())
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| cache::THUMBNAIL_SIZES.contains(&n));
+        let is_app_dir = path.parent() == Some(fail_root.as_path());
         if is_size_dir || is_app_dir {
             if path.is_dir() {
                 ws.add(path);
-                self.scan_cache_dir_into_index(path, ws, true);
-            } else if !path.exists() {
+                if let Err(e) = self.scan_cache_dir(path, ws, true) {
+                    warn!("cache scan: could not scan {}: {}", path.display(), e);
+                }
+                let desired = self.desired_watches();
+                ws.sync(&desired);
+            } else {
                 ws.remove(path);
+                let desired = self.desired_watches();
+                ws.sync(&desired);
             }
             return;
         }
-        // A thumbnail file event
+
+        // A thumbnail file event.
         let name = match path.file_name().and_then(|n| n.to_str()) {
             Some(n) => n,
             None => return,
@@ -295,6 +314,28 @@ impl Daemon {
             return;
         }
         self.handle_thumbnail_event(ws, path, kind);
+    }
+
+    fn desired_watches(&self) -> HashSet<PathBuf> {
+        let root = self.cache_root();
+        let mut desired: HashSet<PathBuf> = self.dir_refcount.keys().cloned().collect();
+        if root.is_dir() {
+            desired.insert(root.clone());
+            for dir in cache::cache_dirs(&root) {
+                desired.insert(dir);
+            }
+            let fail_root = root.join("fail");
+            if fail_root.is_dir() {
+                desired.insert(fail_root);
+            }
+        } else if let Some(parent) = root.parent() {
+            // Keep watching the parent while the cache root is missing so a
+            // recreated cache is noticed immediately.
+            if parent.is_dir() {
+                desired.insert(parent.to_path_buf());
+            }
+        }
+        desired
     }
 
     fn handle_thumbnail_event(&mut self, ws: &mut WatchSet, path: &Path, kind: &EventKind) {
@@ -308,36 +349,6 @@ impl Daemon {
             ThumbAction::Upsert => self.upsert_thumbnail(path, ws),
             ThumbAction::Remove => self.index_remove(path),
             ThumbAction::Ignore => {}
-        }
-    }
-
-    fn scan_cache_dir_into_index(&mut self, dir: &Path, ws: &mut WatchSet, purge: bool) {
-        // reuse initial scan logic for a single dir
-        let entries = match cache::scan_single_dir(dir) {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-        for entry in entries {
-            if let Some(uri) = &entry.original_uri {
-                if let Ok(orig) = uri::decode(uri) {
-                    let parent = orig.parent().map(|p| p.to_path_buf());
-                    if let Some(p) = &parent {
-                        ws.add(p);
-                    }
-                    match sweep::is_path_gone_safely(&orig) {
-                        sweep::GoneStatus::Gone => {
-                            if purge && !self.dry_run {
-                                let _ = sweep::remove_thumbnail(&entry.path, &self.cache_root());
-                            } else if purge && self.dry_run {
-                                info!("Would remove thumbnail: {}", entry.path.display());
-                            }
-                        }
-                        sweep::GoneStatus::Exists | sweep::GoneStatus::Unknown => {
-                            self.index_insert(orig, entry.path.clone());
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -407,49 +418,48 @@ impl Daemon {
     }
 
     fn run_sweep(&mut self, ws: &mut WatchSet) {
-        // Reconcile: scan cache, update index, purge orphans
-        // For simplicity, rebuild index from scratch
+        let root = self.cache_root();
+        if !root.is_dir() {
+            // The cache can be temporarily unavailable (network home,
+            // removable media, permissions). Keep the old index and watches
+            // instead of dropping all inotify coverage, but watch the parent
+            // so a recreated cache root is noticed.
+            debug!(
+                "cache root unavailable; keeping index and watches: {}",
+                root.display()
+            );
+            let desired = self.desired_watches();
+            ws.sync(&desired);
+            return;
+        }
+
+        // Build the new index transactionally: restore the old one if any
+        // directory could not be read.
         let old_index = std::mem::take(&mut self.index);
         let old_thumb_to_original = std::mem::take(&mut self.thumb_to_original);
-        let _ = old_index;
-        let _ = old_thumb_to_original;
-        self.dir_refcount.clear();
+        let old_refcount = std::mem::take(&mut self.dir_refcount);
 
-        // Re-add cache watches
-        self.add_cache_watches(ws);
-
-        // Scan
-        for dir in cache::cache_dirs(&self.cache_root()) {
-            self.scan_cache_dir_into_index(&dir, ws, true);
-        }
-        let fail_root = self.cache_root().join("fail");
-        if let Ok(entries) = fs::read_dir(&fail_root) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    self.scan_cache_dir_into_index(&p, ws, true);
-                }
+        let mut failed = false;
+        for dir in cache::cache_dirs(&root) {
+            if let Err(e) = self.scan_cache_dir(&dir, ws, true) {
+                warn!("sweep: could not scan {}: {}", dir.display(), e);
+                failed = true;
+                break;
             }
         }
+        if failed {
+            self.index = old_index;
+            self.thumb_to_original = old_thumb_to_original;
+            self.dir_refcount = old_refcount;
+            return;
+        }
 
-        // Reconcile watches: remove watches not in desired set
-        let desired: HashSet<PathBuf> = self.dir_refcount.keys().cloned().collect();
-        let current: Vec<PathBuf> = ws.watched_paths().clone().into_iter().collect();
-        for p in current {
-            // only remove original parent dirs, not cache dirs
-            if !self.is_cache_path(&p) && !desired.contains(&p) {
-                ws.remove(&p);
-            }
-        }
-        // Add missing (if not degraded)
-        if !ws.is_degraded() {
-            for p in &desired {
-                if !ws.contains(p) && !ws.add(p) {
-                    // hit limit
-                    break;
-                }
-            }
-        }
+        drop(old_index);
+        drop(old_thumb_to_original);
+        drop(old_refcount);
+
+        let desired = self.desired_watches();
+        ws.sync(&desired);
     }
 }
 
@@ -501,6 +511,7 @@ mod tests {
         RemoveKind,
     };
     use notify::RecursiveMode;
+    use std::fs;
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
