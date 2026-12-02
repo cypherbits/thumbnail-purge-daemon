@@ -14,6 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone)]
+struct ThumbRecord {
+    original: PathBuf,
+    fingerprint: cache::FileFingerprint,
+}
+
 pub struct Daemon {
     cfg: Config,
     dry_run: bool,
@@ -21,8 +27,8 @@ pub struct Daemon {
     interval: u64,
     // original path -> thumbnail paths
     index: HashMap<PathBuf, Vec<PathBuf>>,
-    // thumbnail path -> original path
-    thumb_to_original: HashMap<PathBuf, PathBuf>,
+    // thumbnail path -> original path and last-seen metadata
+    thumb_to_original: HashMap<PathBuf, ThumbRecord>,
     // refcount of original parent dirs
     dir_refcount: HashMap<PathBuf, usize>,
 }
@@ -142,19 +148,46 @@ impl Daemon {
     }
 
     fn scan_cache_dir(&mut self, dir: &Path, ws: &mut WatchSet, purge: bool) -> anyhow::Result<()> {
-        let entries = cache::scan_single_dir(dir)?;
-        for entry in entries {
-            let Some(uri) = &entry.original_uri else {
+        let files = cache::list_single_dir(dir)?;
+        let mut seen = HashSet::with_capacity(files.len());
+
+        for file in files {
+            let path = file.path;
+            let known = self
+                .thumb_to_original
+                .get(&path)
+                .map(|record| record.fingerprint);
+
+            // Unchanged thumbnails are already indexed. Avoid opening and
+            // decoding them again on every periodic sweep.
+            if known == Some(file.fingerprint) {
+                seen.insert(path);
                 continue;
+            }
+
+            let uri = match cache::read_thumb_uri(&path) {
+                Ok(Some(uri)) => uri,
+                _ => {
+                    // A previously indexed thumbnail that can no longer be
+                    // read (or lost its URI) is no longer a valid entry.
+                    self.remove_indexed_thumb(&path, ws);
+                    seen.insert(path);
+                    continue;
+                }
             };
-            let orig = match uri::decode(uri) {
-                Ok(p) => p,
-                Err(_) => continue,
+            let orig = match uri::decode(&uri) {
+                Ok(orig) => orig,
+                Err(_) => {
+                    self.remove_indexed_thumb(&path, ws);
+                    seen.insert(path);
+                    continue;
+                }
             };
             match sweep::is_path_gone_safely(&orig) {
                 sweep::GoneStatus::Gone => {
+                    self.remove_indexed_thumb(&path, ws);
                     if purge {
-                        self.remove_orphan_thumbnail(&entry.path);
+                        self.remove_orphan_thumbnail(&path);
                     }
                     // Don't index or watch orphan originals.
                 }
@@ -162,34 +195,77 @@ impl Daemon {
                     if let Some(parent) = orig.parent() {
                         ws.add(parent);
                     }
-                    if let Some(old_parent) = self.index_insert(orig, entry.path) {
+                    if let Some(old_parent) =
+                        self.index_insert(orig, path.clone(), file.fingerprint)
+                    {
                         ws.remove(&old_parent);
                     }
                 }
             }
+            seen.insert(path);
+        }
+
+        // Files removed from this directory disappear from the index.
+        let stale: Vec<PathBuf> = self
+            .thumb_to_original
+            .keys()
+            .filter(|thumb| thumb.parent() == Some(dir) && !seen.contains(thumb.as_path()))
+            .cloned()
+            .collect();
+        for thumb in stale {
+            self.remove_indexed_thumb(&thumb, ws);
         }
         Ok(())
     }
 
-    fn index_insert(&mut self, original: PathBuf, thumb: PathBuf) -> Option<PathBuf> {
+    fn remove_indexed_thumb(&mut self, thumb: &Path, ws: &mut WatchSet) {
+        if let Some(parent) = self.index_remove(thumb) {
+            ws.remove(&parent);
+        }
+    }
+
+    fn index_insert(
+        &mut self,
+        original: PathBuf,
+        thumb: PathBuf,
+        fingerprint: cache::FileFingerprint,
+    ) -> Option<PathBuf> {
         let parent = original.parent().map(|p| p.to_path_buf());
-        let is_new = !self.thumb_to_original.contains_key(&thumb);
-        if is_new {
+        if !self.thumb_to_original.contains_key(&thumb) {
             self.index
                 .entry(original.clone())
                 .or_default()
                 .push(thumb.clone());
-            self.thumb_to_original.insert(thumb, original);
+            self.thumb_to_original.insert(
+                thumb,
+                ThumbRecord {
+                    original,
+                    fingerprint,
+                },
+            );
             if let Some(p) = parent {
                 *self.dir_refcount.entry(p).or_insert(0) += 1;
             }
             return None;
         }
 
-        let old_orig = match self.thumb_to_original.get(&thumb) {
-            Some(orig) if orig != &original => orig.clone(),
-            _ => return None,
-        };
+        let old_orig = self
+            .thumb_to_original
+            .get(&thumb)
+            .map(|record| record.original.clone());
+        let old_orig = old_orig?;
+        if old_orig == original {
+            // The URI did not change; only refresh the metadata stamp so the
+            // next sweep can skip reading this file.
+            self.thumb_to_original.insert(
+                thumb,
+                ThumbRecord {
+                    original,
+                    fingerprint,
+                },
+            );
+            return None;
+        }
 
         if let Some(v) = self.index.get_mut(&old_orig) {
             v.retain(|t| t != &thumb);
@@ -213,7 +289,13 @@ impl Daemon {
             .entry(original.clone())
             .or_default()
             .push(thumb.clone());
-        self.thumb_to_original.insert(thumb, original);
+        self.thumb_to_original.insert(
+            thumb,
+            ThumbRecord {
+                original,
+                fingerprint,
+            },
+        );
         if let Some(p) = parent {
             *self.dir_refcount.entry(p.clone()).or_insert(0) += 1;
             // If the URI changed to a file in the same directory, the
@@ -226,7 +308,7 @@ impl Daemon {
     }
 
     fn index_remove(&mut self, thumb: &Path) -> Option<PathBuf> {
-        let orig = self.thumb_to_original.remove(thumb)?;
+        let orig = self.thumb_to_original.remove(thumb)?.original;
         if let Some(v) = self.index.get_mut(&orig) {
             v.retain(|t| t != thumb);
             if v.is_empty() {
@@ -271,48 +353,16 @@ impl Daemon {
         let root = self.cache_root();
         let fail_root = root.join("fail");
 
-        // Cache root or fail root itself.
-        if path == root || path == fail_root {
-            if path.is_dir() {
-                self.add_cache_watches(ws);
-                for dir in cache::cache_dirs(&root) {
-                    if let Err(e) = self.scan_cache_dir(&dir, ws, true) {
-                        warn!("cache scan: could not scan {}: {}", dir.display(), e);
-                    }
-                }
-                let desired = self.desired_watches();
-                ws.sync(&desired);
-            } else {
-                // The directory may be temporarily unavailable (unmount,
-                // network home). Keep the index; the next successful sweep
-                // rebuilds it. Only drop the watch.
-                ws.remove(path);
-                let desired = self.desired_watches();
-                ws.sync(&desired);
-            }
-            return;
-        }
-
-        // A size dir or a fail/<app> dir.
+        // Cache root, fail root, size dir or fail/<app> dir. Reconcile the
+        // whole tree so stale index entries are cleaned up as well.
         let is_size_dir = path.parent() == Some(root.as_path())
             && path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| cache::THUMBNAIL_SIZES.contains(&n));
         let is_app_dir = path.parent() == Some(fail_root.as_path());
-        if is_size_dir || is_app_dir {
-            if path.is_dir() {
-                ws.add(path);
-                if let Err(e) = self.scan_cache_dir(path, ws, true) {
-                    warn!("cache scan: could not scan {}: {}", path.display(), e);
-                }
-                let desired = self.desired_watches();
-                ws.sync(&desired);
-            } else {
-                ws.remove(path);
-                let desired = self.desired_watches();
-                ws.sync(&desired);
-            }
+        if path == root || path == fail_root || is_size_dir || is_app_dir {
+            self.run_sweep(ws);
             return;
         }
 
@@ -376,11 +426,10 @@ impl Daemon {
         if !meta.is_file() {
             // A thumbnail replaced by a symlink or directory is no longer a
             // valid cache entry.
-            if let Some(parent) = self.index_remove(thumb) {
-                ws.remove(&parent);
-            }
+            self.remove_indexed_thumb(thumb, ws);
             return;
         }
+        let fingerprint = cache::FileFingerprint::from_metadata(&meta);
         // read uri
         let uri = match cache::read_thumb_uri(thumb) {
             Ok(Some(u)) => u,
@@ -411,7 +460,7 @@ impl Daemon {
             }
             return;
         }
-        if let Some(old_parent) = self.index_insert(orig, thumb.to_path_buf()) {
+        if let Some(old_parent) = self.index_insert(orig, thumb.to_path_buf(), fingerprint) {
             ws.remove(&old_parent);
         }
     }
@@ -448,6 +497,10 @@ impl Daemon {
         if sweep::is_path_gone_safely(path) != sweep::GoneStatus::Gone {
             return;
         }
+        self.purge_original_known_gone(path, ws);
+    }
+
+    fn purge_original_known_gone(&mut self, path: &Path, ws: &mut WatchSet) {
         let thumbs = self.index.remove(path).unwrap_or_default();
         for t in &thumbs {
             self.thumb_to_original.remove(t);
@@ -492,30 +545,49 @@ impl Daemon {
             return;
         }
 
-        // Build the new index transactionally: restore the old one if any
-        // directory could not be read.
-        let old_index = std::mem::take(&mut self.index);
-        let old_thumb_to_original = std::mem::take(&mut self.thumb_to_original);
-        let old_refcount = std::mem::take(&mut self.dir_refcount);
-
-        let mut failed = false;
+        // Reconcile directory by directory. A directory that cannot be read
+        // keeps its existing entries; this is safer than dropping the whole
+        // index and avoids keeping a second copy of it in memory.
         for dir in cache::cache_dirs(&root) {
             if let Err(e) = self.scan_cache_dir(&dir, ws, true) {
                 warn!("sweep: could not scan {}: {}", dir.display(), e);
-                failed = true;
-                break;
             }
         }
-        if failed {
-            self.index = old_index;
-            self.thumb_to_original = old_thumb_to_original;
-            self.dir_refcount = old_refcount;
-            return;
+
+        // Drop entries whose cache directory is gone. Directories that exist
+        // but could not be scanned are kept above.
+        let known_dirs: HashSet<PathBuf> = self
+            .thumb_to_original
+            .keys()
+            .filter_map(|thumb| thumb.parent().map(Path::to_path_buf))
+            .collect();
+        for dir in known_dirs {
+            let gone = match fs::metadata(&dir) {
+                Ok(meta) => !meta.is_dir(),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            if !gone {
+                continue;
+            }
+            let stale: Vec<PathBuf> = self
+                .thumb_to_original
+                .keys()
+                .filter(|thumb| thumb.parent() == Some(dir.as_path()))
+                .cloned()
+                .collect();
+            for thumb in stale {
+                self.remove_indexed_thumb(&thumb, ws);
+            }
         }
 
-        drop(old_index);
-        drop(old_thumb_to_original);
-        drop(old_refcount);
+        // Verify each original once, regardless of how many thumbnail sizes
+        // point to it.
+        let originals: Vec<PathBuf> = self.index.keys().cloned().collect();
+        for orig in originals {
+            if sweep::is_path_gone_safely(&orig) == sweep::GoneStatus::Gone {
+                self.purge_original_known_gone(&orig, ws);
+            }
+        }
 
         let desired = self.desired_watches();
         ws.sync(&desired);
@@ -572,6 +644,30 @@ mod tests {
     use std::fs;
     use std::sync::mpsc::channel;
     use std::time::Duration;
+
+    fn test_watch_set() -> WatchSet {
+        let (tx, _rx) = channel();
+        WatchSet::new(RecommendedWatcher::new(tx, watcher_config()).unwrap())
+    }
+
+    fn write_png(path: &Path, uri: &str) {
+        use png::Encoder;
+
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let file = fs::File::create(path).unwrap();
+        let writer = std::io::BufWriter::new(file);
+        let mut encoder = Encoder::new(writer, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .add_text_chunk("Thumb::URI".to_string(), uri.to_string())
+            .unwrap();
+        let mut png_writer = encoder.write_header().unwrap();
+        png_writer.write_image_data(&[0, 0, 0, 0]).unwrap();
+        png_writer.finish().unwrap();
+    }
 
     #[test]
     fn watcher_config_excludes_self_triggering_events() {
@@ -678,16 +774,17 @@ mod tests {
         let a_parent = a.parent().unwrap().to_path_buf();
         let b_parent = b.parent().unwrap().to_path_buf();
 
-        assert_eq!(daemon.index_insert(a.clone(), thumb.clone()), None);
+        let fp = cache::FileFingerprint::zero();
+        assert_eq!(daemon.index_insert(a.clone(), thumb.clone(), fp), None);
         assert_eq!(daemon.dir_refcount.get(&a_parent), Some(&1));
 
         // Same parent: the refcount goes 1 -> 0 -> 1, but the watch must
         // not be removed.
-        assert_eq!(daemon.index_insert(a2, thumb.clone()), None);
+        assert_eq!(daemon.index_insert(a2, thumb.clone(), fp), None);
         assert_eq!(daemon.dir_refcount.get(&a_parent), Some(&1));
 
         assert_eq!(
-            daemon.index_insert(b.clone(), thumb.clone()),
+            daemon.index_insert(b.clone(), thumb.clone(), fp),
             Some(a_parent.clone())
         );
         assert!(!daemon.dir_refcount.contains_key(&a_parent));
@@ -743,6 +840,183 @@ mod tests {
     }
 
     #[test]
+    fn incremental_sweep_skips_unchanged_thumbnails() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", original.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        daemon.initial_scan(&mut ws, true);
+        assert_eq!(daemon.index.get(&original).map(Vec::len), Some(1));
+
+        let reads = cache::read_count();
+        daemon.run_sweep(&mut ws);
+        assert_eq!(
+            cache::read_count(),
+            reads,
+            "unchanged thumbnails must not be opened again"
+        );
+        assert_eq!(daemon.index.get(&original).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn incremental_sweep_adds_and_removes_entries() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", original.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        daemon.initial_scan(&mut ws, true);
+
+        // New valid entry discovered by the sweep.
+        let second = normal.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png");
+        write_png(&second, &format!("file://{}", original.display()));
+        daemon.run_sweep(&mut ws);
+        assert_eq!(daemon.index.get(&original).map(Vec::len), Some(2));
+
+        // New orphan removed by the sweep.
+        let orphan = normal.join("cccccccccccccccccccccccccccccccc.png");
+        write_png(
+            &orphan,
+            &format!("file://{}", tmp.path().join("missing").display()),
+        );
+        daemon.run_sweep(&mut ws);
+        assert!(!orphan.exists());
+        assert_eq!(daemon.index.get(&original).map(Vec::len), Some(2));
+
+        // Removed thumbnail disappears from the index.
+        fs::remove_file(&second).unwrap();
+        daemon.run_sweep(&mut ws);
+        assert_eq!(daemon.index.get(&original).map(Vec::len), Some(1));
+        assert!(daemon.thumb_to_original.contains_key(&thumb));
+    }
+
+    #[test]
+    fn incremental_sweep_purges_when_original_is_deleted() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", original.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        daemon.initial_scan(&mut ws, true);
+        fs::remove_file(&original).unwrap();
+        daemon.run_sweep(&mut ws);
+
+        assert!(!thumb.exists());
+        assert!(daemon.index.is_empty());
+        assert!(daemon.thumb_to_original.is_empty());
+        assert!(daemon.dir_refcount.is_empty());
+    }
+
+    #[test]
+    fn incremental_sweep_updates_changed_uri_and_refcounts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let first_dir = tmp.path().join("first");
+        let second_dir = tmp.path().join("second");
+        fs::create_dir_all(&first_dir).unwrap();
+        fs::create_dir_all(&second_dir).unwrap();
+        let first = first_dir.join("a.txt");
+        let second = second_dir.join("b.txt");
+        fs::write(&first, b"x").unwrap();
+        fs::write(&second, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", first.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        daemon.initial_scan(&mut ws, true);
+        write_png(&thumb, &format!("file://{}", second.display()));
+        daemon.run_sweep(&mut ws);
+
+        assert!(!daemon.index.contains_key(&first));
+        assert_eq!(daemon.index.get(&second).map(Vec::len), Some(1));
+        assert_eq!(
+            daemon.thumb_to_original.get(&thumb).map(|r| &r.original),
+            Some(&second)
+        );
+        assert!(!daemon.dir_refcount.contains_key(&first_dir));
+        assert_eq!(daemon.dir_refcount.get(&second_dir), Some(&1));
+    }
+
+    #[test]
+    fn incremental_sweep_keeps_index_when_cache_root_disappears() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", original.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        daemon.initial_scan(&mut ws, true);
+
+        let moved = tmp.path().join("cache-away");
+        fs::rename(&cache, &moved).unwrap();
+        daemon.run_sweep(&mut ws);
+        assert_eq!(daemon.index.get(&original).map(Vec::len), Some(1));
+        fs::rename(&moved, &cache).unwrap();
+    }
+
+    #[test]
     fn purge_original_tree_removes_nested_entries() {
         let tmp = tempfile::TempDir::new().unwrap();
         let cache = tmp.path().join("cache");
@@ -753,8 +1027,9 @@ mod tests {
         let nested = top.join("sub");
         let a = nested.join("a.txt");
         let b = nested.join("b.txt");
-        daemon.index_insert(a, tmp.path().join("a.png"));
-        daemon.index_insert(b, tmp.path().join("b.png"));
+        let fp = cache::FileFingerprint::zero();
+        daemon.index_insert(a, tmp.path().join("a.png"), fp);
+        daemon.index_insert(b, tmp.path().join("b.png"), fp);
         assert_eq!(daemon.dir_refcount.get(&nested), Some(&2));
 
         let (tx, _rx) = channel();
