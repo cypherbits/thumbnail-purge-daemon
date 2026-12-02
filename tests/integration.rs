@@ -65,7 +65,6 @@ fn sweep_removes_orphan_keeps_valid() {
 
     let cfg = tpd::Config {
         cache_dir: cache.clone(),
-        dry_run: false,
     };
     let removed = tpd::sweep_once(&cfg, false).unwrap();
     assert_eq!(removed, 1);
@@ -91,7 +90,6 @@ fn sweep_handles_all_sizes_and_fail() {
 
     let cfg = tpd::Config {
         cache_dir: cache.clone(),
-        dry_run: false,
     };
     let removed = tpd::sweep_once(&cfg, false).unwrap();
     assert_eq!(removed, 5);
@@ -121,7 +119,6 @@ fn sweep_skips_missing_uri() {
     }
     let cfg = tpd::Config {
         cache_dir: cache.clone(),
-        dry_run: false,
     };
     let removed = tpd::sweep_once(&cfg, false).unwrap();
     assert_eq!(removed, 0);
@@ -140,7 +137,6 @@ fn sweep_dry_run_does_not_delete() {
     make_png_with_uri(&thumb, &uri);
     let cfg = tpd::Config {
         cache_dir: cache.clone(),
-        dry_run: true,
     };
     let removed = tpd::sweep_once(&cfg, true).unwrap();
     assert_eq!(removed, 1);
@@ -159,7 +155,6 @@ fn sweep_skips_symlink() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let cfg = tpd::Config {
         cache_dir: cache.clone(),
-        dry_run: false,
     };
     let removed = tpd::sweep_once(&cfg, false).unwrap();
     assert_eq!(removed, 0);

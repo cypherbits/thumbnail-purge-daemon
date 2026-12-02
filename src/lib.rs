@@ -15,7 +15,6 @@ pub use daemon::Daemon;
 #[derive(Debug, Clone)]
 pub struct Config {
     pub cache_dir: PathBuf,
-    pub dry_run: bool,
 }
 
 impl Config {
@@ -23,7 +22,16 @@ impl Config {
         let cache_dir = dirs::cache_dir()
             .context("could not determine cache directory")?
             .join("thumbnails");
-        Ok(Self { cache_dir, dry_run: false })
+        Ok(Self { cache_dir })
+    }
+}
+
+/// Effective periodic sweep interval: `0` uses a one-hour fallback.
+pub fn effective_interval(seconds: u64) -> u64 {
+    if seconds == 0 {
+        3600
+    } else {
+        seconds
     }
 }
 
