@@ -1,3 +1,9 @@
+## v0.4.10 - 2026-12-02
+
+### Fixes
+- fix: polish Debian packaging and maintainer scripts
+
+
 ## v0.4.9 - 2026-12-02
 
 ### Fixes
