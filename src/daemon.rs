@@ -4,7 +4,10 @@ use crate::uri;
 use crate::watch::WatchSet;
 use crate::{Config, is_thumbnail_filename};
 use log::{info, warn};
-use notify::{Config as NotifyConfig, Event, EventKind, RecommendedWatcher, Watcher};
+use notify::event::{AccessKind, AccessMode, ModifyKind};
+use notify::{
+    Config as NotifyConfig, Event, EventKind, EventKindMask, RecommendedWatcher, Watcher,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,7 +44,7 @@ impl Daemon {
     pub fn run(&mut self) {
         info!("Thumbnail purge daemon running (interval {}s)", self.interval);
         let (tx, rx) = channel();
-        let watcher = match RecommendedWatcher::new(tx, NotifyConfig::default()) {
+        let watcher = match RecommendedWatcher::new(tx, watcher_config()) {
             Ok(w) => w,
             Err(e) => {
                 warn!("failed to create watcher: {}", e);
@@ -291,15 +294,20 @@ impl Daemon {
         if !is_thumbnail_filename(name) {
             return;
         }
-        match kind {
-            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Access(_) => {
-                // upsert
-                self.upsert_thumbnail(path, ws);
-            }
-            EventKind::Remove(_) => {
-                self.index_remove(path);
-            }
-            _ => {}
+        self.handle_thumbnail_event(ws, path, kind);
+    }
+
+    fn handle_thumbnail_event(&mut self, ws: &mut WatchSet, path: &Path, kind: &EventKind) {
+        let action = match kind {
+            // A rename reports both the old and the new path. Only stat for
+            // that case; the other event kinds do not need an extra syscall.
+            EventKind::Modify(ModifyKind::Name(_)) => thumbnail_action(kind, path.exists()),
+            _ => thumbnail_action(kind, true),
+        };
+        match action {
+            ThumbAction::Upsert => self.upsert_thumbnail(path, ws),
+            ThumbAction::Remove => self.index_remove(path),
+            ThumbAction::Ignore => {}
         }
     }
 
@@ -445,4 +453,140 @@ impl Daemon {
     }
 }
 
-// cache::scan_single_dir added in cache module
+/// Event kinds the daemon needs.
+///
+/// Access events are deliberately excluded: the daemon itself opens watched
+/// directories and thumbnail files while scanning them, and handling those
+/// `Access(Open)` events would re-trigger the scan in an endless loop.
+/// Metadata events are also excluded because reading files can update atime.
+fn watcher_config() -> NotifyConfig {
+    NotifyConfig::default().with_event_kinds(
+        EventKindMask::CREATE
+            | EventKindMask::REMOVE
+            | EventKindMask::MODIFY_DATA
+            | EventKindMask::MODIFY_NAME
+            | EventKindMask::ACCESS_CLOSE,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThumbAction {
+    Upsert,
+    Remove,
+    Ignore,
+}
+
+fn thumbnail_action(kind: &EventKind, path_exists: bool) -> ThumbAction {
+    match kind {
+        EventKind::Modify(ModifyKind::Name(_)) => {
+            if path_exists {
+                ThumbAction::Upsert
+            } else {
+                ThumbAction::Remove
+            }
+        }
+        EventKind::Create(_)
+        | EventKind::Modify(ModifyKind::Data(_))
+        | EventKind::Access(AccessKind::Close(AccessMode::Write)) => ThumbAction::Upsert,
+        EventKind::Remove(_) => ThumbAction::Remove,
+        _ => ThumbAction::Ignore,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{
+        AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RenameMode,
+        RemoveKind,
+    };
+    use notify::RecursiveMode;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn watcher_config_excludes_self_triggering_events() {
+        let mask = watcher_config().event_kinds();
+        assert!(!mask.intersects(EventKindMask::ACCESS_OPEN));
+        assert!(!mask.intersects(EventKindMask::ACCESS_CLOSE_NOWRITE));
+        assert!(!mask.intersects(EventKindMask::MODIFY_META));
+        assert!(mask.intersects(EventKindMask::CREATE));
+        assert!(mask.intersects(EventKindMask::REMOVE));
+        assert!(mask.intersects(EventKindMask::MODIFY_DATA));
+        assert!(mask.intersects(EventKindMask::MODIFY_NAME));
+        assert!(mask.intersects(EventKindMask::ACCESS_CLOSE));
+    }
+
+    #[test]
+    fn thumbnail_action_ignores_access_and_metadata_events() {
+        assert_eq!(
+            thumbnail_action(&EventKind::Access(AccessKind::Open(AccessMode::Any)), true),
+            ThumbAction::Ignore
+        );
+        assert_eq!(
+            thumbnail_action(&EventKind::Access(AccessKind::Read), true),
+            ThumbAction::Ignore
+        );
+        assert_eq!(
+            thumbnail_action(&EventKind::Access(AccessKind::Close(AccessMode::Read)), true),
+            ThumbAction::Ignore
+        );
+        assert_eq!(
+            thumbnail_action(
+                &EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+                true,
+            ),
+            ThumbAction::Ignore
+        );
+    }
+
+    #[test]
+    fn thumbnail_action_handles_relevant_events() {
+        assert_eq!(
+            thumbnail_action(&EventKind::Create(CreateKind::File), true),
+            ThumbAction::Upsert
+        );
+        assert_eq!(
+            thumbnail_action(&EventKind::Modify(ModifyKind::Data(DataChange::Any)), true),
+            ThumbAction::Upsert
+        );
+        assert_eq!(
+            thumbnail_action(
+                &EventKind::Access(AccessKind::Close(AccessMode::Write)),
+                true,
+            ),
+            ThumbAction::Upsert
+        );
+        assert_eq!(
+            thumbnail_action(&EventKind::Modify(ModifyKind::Name(RenameMode::Any)), true),
+            ThumbAction::Upsert
+        );
+        assert_eq!(
+            thumbnail_action(&EventKind::Modify(ModifyKind::Name(RenameMode::Any)), false),
+            ThumbAction::Remove
+        );
+        assert_eq!(
+            thumbnail_action(&EventKind::Remove(RemoveKind::File), false),
+            ThumbAction::Remove
+        );
+    }
+
+    #[test]
+    fn watcher_mask_does_not_report_directory_reads() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (tx, rx) = channel();
+        let mut watcher = RecommendedWatcher::new(tx, watcher_config()).unwrap();
+        watcher
+            .watch(tmp.path(), RecursiveMode::NonRecursive)
+            .unwrap();
+
+        // Give the watcher time to install the watch, then read the directory.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "reading a watched directory must not produce an inotify event"
+        );
+    }
+}

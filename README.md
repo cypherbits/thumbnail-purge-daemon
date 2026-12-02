@@ -42,16 +42,19 @@ Dry run:
 thumbnail-purge-daemon --dry-run --once
 ```
 
+Logs go to stderr at `info` level by default. Use `RUST_LOG=debug` for more detail.
+
 ## Options
 - `--purge-on-start`: purge orphan thumbnails at startup
 - `--no-purge-on-start`: do not purge at startup
 - `--once`: run one sweep and exit
 - `--dry-run`: log actions without deleting
-- `--interval <secs>`: sweep interval (0 disables periodic sweep)
+- `--interval <secs>`: sweep interval (0 currently uses a 1-hour fallback)
 - `--cache-dir <path>`: override thumbnail cache root
+- `--no-watch`: disable inotify watches (periodic sweep only)
 
 ## Requirements
-- Rust 1.91 o superior (toolchain fijado en 1.91.1 mediante `rust-toolchain.toml`)
+- Rust 1.91 or newer (toolchain pinned to 1.91.1 in `rust-toolchain.toml`)
 - Linux with GNOME
 
 ## Contributing
