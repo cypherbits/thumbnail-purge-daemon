@@ -114,6 +114,6 @@ fn main() -> Result<()> {
     }
 
     let mut daemon = Daemon::new(cfg, args.purge_on_start, args.dry_run, args.interval);
-    daemon.run();
+    daemon.run()?;
     Ok(())
 }

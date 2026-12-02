@@ -188,3 +188,60 @@ fn read_thumb_uri_works() {
     make_png_with_uri(&p, "file:///tmp/x.jpg");
     assert_eq!(tpd::read_thumb_uri(&p).unwrap(), Some("file:///tmp/x.jpg".to_string()));
 }
+
+#[test]
+fn remove_thumbnail_removes_regular_file() {
+    let tmp = TempDir::new().unwrap();
+    let cache = cache_root(&tmp);
+    let normal = cache.join("normal");
+    fs::create_dir_all(&normal).unwrap();
+    let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+    fs::write(&thumb, b"x").unwrap();
+
+    assert!(tpd::remove_thumbnail(&thumb, &cache).unwrap());
+    assert!(!thumb.exists());
+}
+
+#[test]
+fn remove_thumbnail_rejects_outside_cache() {
+    let tmp = TempDir::new().unwrap();
+    let cache = cache_root(&tmp);
+    fs::create_dir_all(&cache).unwrap();
+    let outside = tmp.path().join("outside.png");
+    fs::write(&outside, b"x").unwrap();
+
+    assert!(!tpd::remove_thumbnail(&outside, &cache).unwrap());
+    assert!(outside.exists());
+}
+
+#[test]
+fn remove_thumbnail_skips_symlink_file() {
+    let tmp = TempDir::new().unwrap();
+    let cache = cache_root(&tmp);
+    let normal = cache.join("normal");
+    fs::create_dir_all(&normal).unwrap();
+    let target = tmp.path().join("target.png");
+    fs::write(&target, b"x").unwrap();
+    let link = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    assert!(!tpd::remove_thumbnail(&link, &cache).unwrap());
+    assert!(link.exists());
+    assert!(target.exists());
+}
+
+#[test]
+fn remove_thumbnail_skips_symlink_parent() {
+    let tmp = TempDir::new().unwrap();
+    let cache = cache_root(&tmp);
+    fs::create_dir_all(&cache).unwrap();
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let target = outside_dir.join("thumb.png");
+    fs::write(&target, b"x").unwrap();
+    let link = cache.join("linkdir");
+    std::os::unix::fs::symlink(&outside_dir, &link).unwrap();
+
+    assert!(!tpd::remove_thumbnail(&link.join("thumb.png"), &cache).unwrap());
+    assert!(target.exists());
+}

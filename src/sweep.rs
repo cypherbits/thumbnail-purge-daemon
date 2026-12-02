@@ -111,76 +111,79 @@ fn decode_mount_point(s: &str) -> PathBuf {
 
 /// Remove a thumbnail file safely: only if it's directly under cache_root,
 /// a regular file (not symlink), and the path is valid.
-pub fn remove_thumbnail(thumb_path: &Path, cache_root: &Path) -> Result<()> {
+///
+/// Returns `true` when the file was removed (or was already gone) and
+/// `false` when it was skipped or could not be removed.
+pub fn remove_thumbnail(thumb_path: &Path, cache_root: &Path) -> Result<bool> {
     let canonical_root = match cache_root.canonicalize() {
         Ok(r) => r,
-        Err(_) => return Ok(()), // can't canonicalize, skip
+        Err(_) => return Ok(false), // can't canonicalize, skip
     };
     let parent = match thumb_path.parent() {
         Some(p) => p,
-        None => return Ok(()),
+        None => return Ok(false),
     };
     let canonical_parent = match parent.canonicalize() {
         Ok(r) => r,
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(false),
     };
     if !canonical_parent.starts_with(&canonical_root) {
         warn!("thumbnail not under cache root, skipping: {}", thumb_path.display());
-        return Ok(());
+        return Ok(false);
     }
-    // Check it's a regular file, not a symlink
+    // Check it's a regular file, not a symlink.
     let meta = match fs::symlink_metadata(thumb_path) {
         Ok(m) => m,
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(false),
     };
     if !meta.is_file() || meta.file_type().is_symlink() {
-        return Ok(());
+        return Ok(false);
     }
-    // Use unlinkat via the parent dir fd for extra safety
+
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::OpenOptionsExt;
-    let dir_fd = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(parent)
-    {
-        Ok(f) => f,
-        Err(_) => {
-            // Fall back to remove_file
-            match fs::remove_file(thumb_path) {
-                Ok(_) => {
-                    info!("Removed thumbnail: {}", thumb_path.display());
-                }
-                Err(e) => warn!("Failed to remove thumbnail {}: {}", thumb_path.display(), e),
-            }
-            return Ok(());
-        }
+
+    let c_parent = match std::ffi::CString::new(canonical_parent.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(_) => return Ok(false),
     };
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: c_parent is a valid NUL-terminated path.
+    let raw_fd = unsafe { libc::open(c_parent.as_ptr(), flags) };
+    if raw_fd < 0 {
+        debug!(
+            "could not open thumbnail parent {}: {}",
+            canonical_parent.display(),
+            std::io::Error::last_os_error()
+        );
+        return Ok(false);
+    }
+    // SAFETY: raw_fd is a valid descriptor returned by open(); OwnedFd owns it.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
     let file_name = match thumb_path.file_name() {
         Some(n) => n,
-        None => return Ok(()),
+        None => return Ok(false),
     };
-    // Use libc::unlinkat
     let c_name = match std::ffi::CString::new(file_name.as_bytes()) {
         Ok(c) => c,
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(false),
     };
-    let ret = unsafe {
-        libc::unlinkat(
-            std::os::fd::AsRawFd::as_raw_fd(&dir_fd),
-            c_name.as_ptr(),
-            0,
-        )
-    };
+    // SAFETY: dir_fd is an open directory descriptor and c_name is a valid
+    // NUL-terminated file name. unlinkat does not follow symlinks.
+    let ret = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
     if ret == 0 {
         info!("Removed thumbnail: {}", thumb_path.display());
-    } else {
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::NotFound {
-            warn!("Failed to remove thumbnail {}: {}", thumb_path.display(), err);
-        }
+        return Ok(true);
     }
-    Ok(())
+
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::NotFound {
+        // Someone else removed it; the cache is clean either way.
+        return Ok(true);
+    }
+    warn!("Failed to remove thumbnail {}: {}", thumb_path.display(), err);
+    Ok(false)
 }
 
 /// Run a full sweep, returning the number of thumbnails removed.
@@ -200,10 +203,10 @@ pub fn run(cfg: &crate::Config, dry_run: bool) -> Result<usize> {
                         GoneStatus::Gone => {
                             if dry_run {
                                 info!("Would remove thumbnail: {}", entry.path.display());
-                            } else {
-                                remove_thumbnail(&entry.path, cache_root)?;
+                                removed += 1;
+                            } else if remove_thumbnail(&entry.path, cache_root)? {
+                                removed += 1;
                             }
-                            removed += 1;
                         }
                         GoneStatus::Exists => {}
                         GoneStatus::Unknown => {

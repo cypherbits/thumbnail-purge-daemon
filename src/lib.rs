@@ -47,8 +47,9 @@ pub fn is_path_gone_safely(path: &Path) -> sweep::GoneStatus {
     sweep::is_path_gone_safely(path)
 }
 
-/// Remove a thumbnail file safely.
-pub fn remove_thumbnail(path: &Path, cache_root: &Path) -> Result<()> {
+/// Remove a thumbnail file safely. Returns true when it was removed or was
+/// already gone.
+pub fn remove_thumbnail(path: &Path, cache_root: &Path) -> Result<bool> {
     sweep::remove_thumbnail(path, cache_root)
 }
 
