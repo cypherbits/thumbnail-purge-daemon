@@ -108,6 +108,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Only one long-running daemon per user. Exit successfully on a duplicate
+    // so systemd's Restart=on-failure does not loop.
+    let _instance_lock = match tpd::lock::InstanceLock::acquire()? {
+        Some(lock) => lock,
+        None => {
+            warn!("another thumbnail-purge-daemon instance is already running");
+            return Ok(());
+        }
+    };
+
     // If no-watch, fall back to simple loop
     if args.no_watch {
         let interval = tpd::effective_interval(args.interval);
