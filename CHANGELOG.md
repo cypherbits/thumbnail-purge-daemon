@@ -1,3 +1,9 @@
+## v0.8.0 - 2026-12-02
+
+### Otros
+- chore: clean up Cargo profiles and document incremental sweep
+
+
 ## v0.7.0 - 2026-12-02
 
 ### Features
