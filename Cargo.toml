@@ -5,6 +5,8 @@ edition = "2021"
 rust-version = "1.91"
 license = "MIT"
 description = "Daemon that removes GNOME thumbnails when the original file is deleted"
+homepage = "https://github.com/cypherbits/thumbnail-purge-daemon"
+repository = "https://github.com/cypherbits/thumbnail-purge-daemon"
 
 [dependencies]
 dirs = "7.0"
@@ -42,10 +44,14 @@ strip = "symbols"        # Strip symbols from the final binary
 [package.metadata.deb]
 assets = [
     ["target/release/thumbnail-purge-daemon", "usr/bin/", "755"],
-    ["debian/thumbnail-purge-daemon.service", "usr/lib/systemd/user/", "644"]
+    ["debian/thumbnail-purge-daemon.service", "usr/lib/systemd/user/", "644"],
+    ["debian/copyright", "usr/share/doc/thumbnail-purge-daemon/copyright", "644"]
 ]
-maintainer = "cypherbits <cypherbits@localhost>"
+maintainer = "cypherbits <cypherbits@users.noreply.github.com>"
 maintainer-scripts = "debian"
+section = "utils"
+priority = "optional"
+extended-description = "Per-user daemon that watches the GNOME thumbnail cache and removes thumbnails whose original files no longer exist. It reads Thumb::URI metadata and uses inotify, with a periodic sweep as a safety net."
 
 [dev-dependencies]
 tempfile = "3"
