@@ -95,7 +95,7 @@ fn main() -> Result<()> {
 
     let mut cfg = Config::from_env()?;
     if let Some(cd) = args.cache_dir {
-        cfg.cache_dir = cd;
+        cfg.cache_dir = std::path::absolute(&cd)?;
     }
 
     if args.once {

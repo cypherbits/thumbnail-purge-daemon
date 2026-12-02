@@ -35,6 +35,14 @@ fn uri_reject_remote() {
 }
 
 #[test]
+fn uri_reject_query_fragment_nul_and_long() {
+    assert!(tpd::uri_to_path("file:///tmp/x.png?query").is_err());
+    assert!(tpd::uri_to_path("file:///tmp/x.png#fragment").is_err());
+    assert!(tpd::uri_to_path("file:///tmp/x%00y.png").is_err());
+    assert!(tpd::uri_to_path(&format!("file:///tmp/{}", "a".repeat(8192))).is_err());
+}
+
+#[test]
 fn is_thumbnail_filename() {
     assert!(tpd::is_thumbnail_filename(
         "0123456789abcdef0123456789abcdef.png"
@@ -43,6 +51,11 @@ fn is_thumbnail_filename() {
     assert!(!tpd::is_thumbnail_filename(
         "0123456789abcdef0123456789abcdef.jpg"
     ));
+
+    // 30 ASCII bytes + 2-byte UTF-8 char + ".png" = 36 bytes. This exercises
+    // the byte-length/slice path with a non-ASCII character.
+    let non_ascii = format!("{}é.png", "a".repeat(30));
+    assert!(!tpd::is_thumbnail_filename(&non_ascii));
 }
 
 #[test]

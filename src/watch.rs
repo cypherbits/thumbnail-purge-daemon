@@ -59,16 +59,8 @@ impl WatchSet {
         self.watched.contains(path)
     }
 
-    pub fn is_degraded(&self) -> bool {
-        self.degraded
-    }
-
     pub fn clear_degraded(&mut self) {
         self.degraded = false;
-    }
-
-    pub fn watcher_mut(&mut self) -> &mut RecommendedWatcher {
-        &mut self.watcher
     }
 
     /// Reconcile the inotify watches with `desired`.
@@ -103,13 +95,7 @@ impl WatchSet {
             }
         }
     }
-
-    pub fn watched_paths(&self) -> &HashSet<PathBuf> {
-        &self.watched
-    }
 }
-
-// Placeholder removed: Config is used by callers.
 
 #[cfg(test)]
 mod tests {
