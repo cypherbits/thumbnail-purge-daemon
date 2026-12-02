@@ -41,16 +41,16 @@ impl Daemon {
     }
 
     /// Run the daemon event loop.
-    pub fn run(&mut self) {
+    pub fn run(&mut self) -> anyhow::Result<()> {
         info!("Thumbnail purge daemon running (interval {}s)", self.interval);
         let (tx, rx) = channel();
         let watcher = match RecommendedWatcher::new(tx, watcher_config()) {
             Ok(w) => w,
             Err(e) => {
                 warn!("failed to create watcher: {}", e);
-                // Fall back to sweep-only loop
+                // Fall back to sweep-only loop.
                 self.run_sweep_only();
-                return;
+                return Ok(());
             }
         };
         let mut watch_set = WatchSet::new(watcher);
@@ -87,7 +87,7 @@ impl Daemon {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     warn!("watcher channel disconnected");
-                    break;
+                    return Err(anyhow::anyhow!("watcher channel disconnected"));
                 }
             }
         }
@@ -429,8 +429,12 @@ impl Daemon {
     fn remove_orphan_thumbnail(&mut self, thumb: &Path) {
         if self.dry_run {
             info!("Would remove thumbnail: {}", thumb.display());
-        } else {
-            let _ = sweep::remove_thumbnail(thumb, &self.cache_root());
+            return;
+        }
+        match sweep::remove_thumbnail(thumb, &self.cache_root()) {
+            Ok(true) => {}
+            Ok(false) => debug!("thumbnail removal skipped: {}", thumb.display()),
+            Err(e) => warn!("thumbnail removal failed for {}: {}", thumb.display(), e),
         }
     }
 
