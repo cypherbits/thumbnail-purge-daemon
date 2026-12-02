@@ -1,3 +1,9 @@
+## v0.8.1 - 2026-12-02
+
+### Fixes
+- fix: stream incremental sweep directory listings
+
+
 ## v0.8.0 - 2026-12-02
 
 ### Otros
