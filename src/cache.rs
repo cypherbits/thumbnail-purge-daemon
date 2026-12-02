@@ -72,7 +72,16 @@ pub fn scan_single_dir(dir: &Path) -> Result<Vec<ThumbEntry>> {
     let mut entries = Vec::new();
     let read_dir = match fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(_) => return Ok(entries),
+        // The directory disappeared between discovery and scanning. Its
+        // thumbnails are gone too, so an empty directory is the right view.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "read_dir {}: {}",
+                dir.display(),
+                e
+            ))
+        }
     };
     for entry in read_dir.flatten() {
         let path = entry.path();
@@ -109,4 +118,15 @@ pub fn scan(cache_root: &Path) -> Result<Vec<ThumbEntry>> {
         entries.extend(scan_single_dir(&dir)?);
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_missing_dir_is_empty() {
+        let missing = Path::new("/definitely/not/a/thumbnail/dir");
+        assert!(scan_single_dir(missing).unwrap().is_empty());
+    }
 }
