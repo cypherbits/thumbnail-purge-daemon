@@ -1,3 +1,9 @@
+## v0.4.6 - 2026-12-02
+
+### Fixes
+- fix: make thumbnail removal fail closed and count real removals
+
+
 ## v0.4.5 - 2026-12-02
 
 ### Fixes
