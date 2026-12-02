@@ -1,3 +1,9 @@
+## v0.4.8 - 2026-12-02
+
+### Fixes
+- fix: validate CLI values and clarify interval semantics
+
+
 ## v0.4.7 - 2026-12-02
 
 ### Fixes
