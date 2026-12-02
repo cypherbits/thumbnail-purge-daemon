@@ -18,7 +18,7 @@ fn parse_args() -> Args {
         purge_on_start: false,
         dry_run: false,
         once: false,
-        interval: 60,
+        interval: 900,
         cache_dir: None,
         no_watch: false,
     };

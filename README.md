@@ -34,7 +34,7 @@ thumbnail-purge-daemon --once
 
 Run as a daemon:
 ```sh
-thumbnail-purge-daemon --purge-on-start --interval 60
+thumbnail-purge-daemon --purge-on-start --interval 900
 ```
 
 Dry run:

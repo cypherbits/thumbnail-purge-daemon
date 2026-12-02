@@ -102,11 +102,12 @@ pub fn scan_single_dir(dir: &Path) -> Result<Vec<ThumbEntry>> {
         if meta.len() > 16 * 1024 * 1024 {
             continue;
         }
-        let uri = read_thumb_uri(&path).ok().flatten();
-        entries.push(ThumbEntry {
-            path,
-            original_uri: uri,
-        });
+        if let Some(uri) = read_thumb_uri(&path).ok().flatten() {
+            entries.push(ThumbEntry {
+                path,
+                original_uri: Some(uri),
+            });
+        }
     }
     Ok(entries)
 }
