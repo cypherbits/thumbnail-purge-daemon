@@ -4,11 +4,12 @@ use crate::uri;
 use crate::watch::WatchSet;
 use crate::{Config, is_thumbnail_filename};
 use log::{debug, info, warn};
-use notify::event::{AccessKind, AccessMode, ModifyKind};
+use notify::event::{AccessKind, AccessMode, ModifyKind, RemoveKind};
 use notify::{
     Config as NotifyConfig, Event, EventKind, EventKindMask, RecommendedWatcher, Watcher,
 };
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -162,10 +163,8 @@ impl Daemon {
             };
             match sweep::is_path_gone_safely(&orig) {
                 sweep::GoneStatus::Gone => {
-                    if purge && !self.dry_run {
-                        let _ = sweep::remove_thumbnail(&entry.path, &self.cache_root());
-                    } else if purge && self.dry_run {
-                        info!("Would remove thumbnail: {}", entry.path.display());
+                    if purge {
+                        self.remove_orphan_thumbnail(&entry.path);
                     }
                     // Don't index or watch orphan originals.
                 }
@@ -173,65 +172,87 @@ impl Daemon {
                     if let Some(parent) = orig.parent() {
                         ws.add(parent);
                     }
-                    self.index_insert(orig, entry.path);
+                    if let Some(old_parent) = self.index_insert(orig, entry.path) {
+                        ws.remove(&old_parent);
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn index_insert(&mut self, original: PathBuf, thumb: PathBuf) {
+    fn index_insert(&mut self, original: PathBuf, thumb: PathBuf) -> Option<PathBuf> {
         let parent = original.parent().map(|p| p.to_path_buf());
         let is_new = !self.thumb_to_original.contains_key(&thumb);
         if is_new {
-            self.index.entry(original.clone()).or_default().push(thumb.clone());
-            self.thumb_to_original.insert(thumb.clone(), original.clone());
+            self.index
+                .entry(original.clone())
+                .or_default()
+                .push(thumb.clone());
+            self.thumb_to_original.insert(thumb, original);
             if let Some(p) = parent {
                 *self.dir_refcount.entry(p).or_insert(0) += 1;
             }
-        } else {
-            // update uri maybe
-            if let Some(old_orig) = self.thumb_to_original.get(&thumb).cloned() {
-                if old_orig != original {
-                    // remove old
-                    if let Some(v) = self.index.get_mut(&old_orig) {
-                        v.retain(|t| t != &thumb);
-                        if v.is_empty() {
-                            self.index.remove(&old_orig);
-                        }
-                    }
-                    if let Some(p) = old_orig.parent() {
-                        if let Some(c) = self.dir_refcount.get_mut(p) {
-                            *c = c.saturating_sub(1);
-                        }
-                    }
-                    self.index.entry(original.clone()).or_default().push(thumb.clone());
-                    self.thumb_to_original.insert(thumb.clone(), original.clone());
-                    if let Some(p) = original.parent() {
-                        *self.dir_refcount.entry(p.to_path_buf()).or_insert(0) += 1;
-                    }
+            return None;
+        }
+
+        let old_orig = match self.thumb_to_original.get(&thumb) {
+            Some(orig) if orig != &original => orig.clone(),
+            _ => return None,
+        };
+
+        if let Some(v) = self.index.get_mut(&old_orig) {
+            v.retain(|t| t != &thumb);
+            if v.is_empty() {
+                self.index.remove(&old_orig);
+            }
+        }
+
+        let mut unwatch = None;
+        if let Some(p) = old_orig.parent().map(|p| p.to_path_buf()) {
+            if let Some(c) = self.dir_refcount.get_mut(&p) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    self.dir_refcount.remove(&p);
+                    unwatch = Some(p);
                 }
             }
         }
+
+        self.index
+            .entry(original.clone())
+            .or_default()
+            .push(thumb.clone());
+        self.thumb_to_original.insert(thumb, original);
+        if let Some(p) = parent {
+            *self.dir_refcount.entry(p.clone()).or_insert(0) += 1;
+            // If the URI changed to a file in the same directory, the
+            // refcount went 1 -> 0 -> 1 but the watch was never removed.
+            if unwatch.as_deref() == Some(p.as_path()) {
+                unwatch = None;
+            }
+        }
+        unwatch
     }
 
-    fn index_remove(&mut self, thumb: &Path) {
-        if let Some(orig) = self.thumb_to_original.remove(thumb) {
-            if let Some(v) = self.index.get_mut(&orig) {
-                v.retain(|t| t != thumb);
-                if v.is_empty() {
-                    self.index.remove(&orig);
-                }
+    fn index_remove(&mut self, thumb: &Path) -> Option<PathBuf> {
+        let orig = self.thumb_to_original.remove(thumb)?;
+        if let Some(v) = self.index.get_mut(&orig) {
+            v.retain(|t| t != thumb);
+            if v.is_empty() {
+                self.index.remove(&orig);
             }
-            if let Some(parent) = orig.parent() {
-                if let Some(c) = self.dir_refcount.get_mut(parent) {
-                    *c = c.saturating_sub(1);
-                    if *c == 0 {
-                        self.dir_refcount.remove(parent);
-                    }
+        }
+        if let Some(parent) = orig.parent().map(|p| p.to_path_buf()) {
+            if let Some(c) = self.dir_refcount.get_mut(&parent) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    self.dir_refcount.remove(&parent);
+                    return Some(parent);
                 }
             }
         }
+        None
     }
 
     fn handle_event(&mut self, ws: &mut WatchSet, event: &Event) {
@@ -347,12 +368,29 @@ impl Daemon {
         };
         match action {
             ThumbAction::Upsert => self.upsert_thumbnail(path, ws),
-            ThumbAction::Remove => self.index_remove(path),
+            ThumbAction::Remove => {
+                if let Some(parent) = self.index_remove(path) {
+                    ws.remove(&parent);
+                }
+            }
             ThumbAction::Ignore => {}
         }
     }
 
     fn upsert_thumbnail(&mut self, thumb: &Path, ws: &mut WatchSet) {
+        // The scanner skips symlinks; keep the event path consistent.
+        let meta = match fs::symlink_metadata(thumb) {
+            Ok(meta) => meta,
+            Err(_) => return,
+        };
+        if !meta.is_file() {
+            // A thumbnail replaced by a symlink or directory is no longer a
+            // valid cache entry.
+            if let Some(parent) = self.index_remove(thumb) {
+                ws.remove(&parent);
+            }
+            return;
+        }
         // read uri
         let uri = match cache::read_thumb_uri(thumb) {
             Ok(Some(u)) => u,
@@ -365,29 +403,48 @@ impl Daemon {
         };
         // check gone
         if sweep::is_path_gone_safely(&orig) == sweep::GoneStatus::Gone {
-            if self.dry_run {
-                info!("Would remove thumbnail: {}", thumb.display());
-            } else {
-                let _ = sweep::remove_thumbnail(thumb, &self.cache_root());
-            }
+            self.remove_orphan_thumbnail(thumb);
             return;
         }
         let parent = orig.parent().map(|p| p.to_path_buf());
-        if let Some(p) = parent {
-            ws.add(&p);
+        if let Some(p) = &parent {
+            ws.add(p);
         }
-        self.index_insert(orig, thumb.to_path_buf());
+        // Re-check after installing the watch: the original could have been
+        // deleted in the window between the first check and ws.add().
+        if sweep::is_path_gone_safely(&orig) == sweep::GoneStatus::Gone {
+            self.remove_orphan_thumbnail(thumb);
+            if let Some(p) = &parent {
+                if !self.dir_refcount.contains_key(p) {
+                    ws.remove(p);
+                }
+            }
+            return;
+        }
+        if let Some(old_parent) = self.index_insert(orig, thumb.to_path_buf()) {
+            ws.remove(&old_parent);
+        }
+    }
+
+    fn remove_orphan_thumbnail(&mut self, thumb: &Path) {
+        if self.dry_run {
+            info!("Would remove thumbnail: {}", thumb.display());
+        } else {
+            let _ = sweep::remove_thumbnail(thumb, &self.cache_root());
+        }
     }
 
     fn handle_original_event(&mut self, ws: &mut WatchSet, path: &Path, kind: &EventKind) {
         match kind {
-            EventKind::Remove(_) => {
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) => {
                 self.purge_original(path, ws);
-            }
-            EventKind::Modify(notify::event::ModifyKind::Name(_)) => {
-                // From or Both or To
-                // Purge the path itself (old name)
-                self.purge_original(path, ws);
+                // A rename or a folder removal can take nested original
+                // parents with it. File removals only need the exact purge
+                // above, which keeps bulk file deletes cheap.
+                let may_be_dir = !matches!(kind, EventKind::Remove(RemoveKind::File));
+                if may_be_dir && self.dir_refcount.keys().any(|p| p.starts_with(path)) {
+                    self.purge_original_tree(path, ws);
+                }
             }
             _ => {}
         }
@@ -400,11 +457,7 @@ impl Daemon {
         let thumbs = self.index.remove(path).unwrap_or_default();
         for t in &thumbs {
             self.thumb_to_original.remove(t);
-            if self.dry_run {
-                info!("Would remove thumbnail: {}", t.display());
-            } else {
-                let _ = sweep::remove_thumbnail(t, &self.cache_root());
-            }
+            self.remove_orphan_thumbnail(t);
         }
         if let Some(parent) = path.parent() {
             if let Some(c) = self.dir_refcount.get_mut(parent) {
@@ -414,6 +467,18 @@ impl Daemon {
                     ws.remove(parent);
                 }
             }
+        }
+    }
+
+    fn purge_original_tree(&mut self, prefix: &Path, ws: &mut WatchSet) {
+        let originals: Vec<PathBuf> = self
+            .index
+            .keys()
+            .filter(|p| p.starts_with(prefix))
+            .cloned()
+            .collect();
+        for orig in originals {
+            self.purge_original(&orig, ws);
         }
     }
 
@@ -599,5 +664,116 @@ mod tests {
             rx.recv_timeout(Duration::from_millis(300)).is_err(),
             "reading a watched directory must not produce an inotify event"
         );
+    }
+
+    #[test]
+    fn refcounts_are_cleaned_when_thumbnail_moves_or_is_removed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = Config {
+            cache_dir: tmp.path().join("cache"),
+            dry_run: false,
+        };
+        let mut daemon = Daemon::new(cfg, false, false, 60);
+
+        let thumb = tmp.path().join("thumb.png");
+        let a = tmp.path().join("a").join("file");
+        let a2 = tmp.path().join("a").join("file2");
+        let b = tmp.path().join("b").join("file");
+        let a_parent = a.parent().unwrap().to_path_buf();
+        let b_parent = b.parent().unwrap().to_path_buf();
+
+        assert_eq!(daemon.index_insert(a.clone(), thumb.clone()), None);
+        assert_eq!(daemon.dir_refcount.get(&a_parent), Some(&1));
+
+        // Same parent: the refcount goes 1 -> 0 -> 1, but the watch must
+        // not be removed.
+        assert_eq!(daemon.index_insert(a2, thumb.clone()), None);
+        assert_eq!(daemon.dir_refcount.get(&a_parent), Some(&1));
+
+        assert_eq!(
+            daemon.index_insert(b.clone(), thumb.clone()),
+            Some(a_parent.clone())
+        );
+        assert!(!daemon.dir_refcount.contains_key(&a_parent));
+        assert_eq!(daemon.dir_refcount.get(&b_parent), Some(&1));
+
+        assert_eq!(daemon.index_remove(&thumb), Some(b_parent.clone()));
+        assert!(daemon.dir_refcount.is_empty());
+        assert!(daemon.index.is_empty());
+        assert!(daemon.thumb_to_original.is_empty());
+    }
+
+    #[test]
+    fn upsert_skips_symlink_thumbnails() {
+        use png::Encoder;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+
+        let target = tmp.path().join("target.png");
+        let file = fs::File::create(&target).unwrap();
+        let writer = std::io::BufWriter::new(file);
+        let mut encoder = Encoder::new(writer, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .add_text_chunk(
+                "Thumb::URI".to_string(),
+                format!("file://{}", original.display()),
+            )
+            .unwrap();
+        let mut png_writer = encoder.write_header().unwrap();
+        png_writer.write_image_data(&[0, 0, 0, 0]).unwrap();
+        png_writer.finish().unwrap();
+
+        let link = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let (tx, _rx) = channel();
+        let watcher = RecommendedWatcher::new(tx, watcher_config()).unwrap();
+        let mut ws = WatchSet::new(watcher);
+        let cfg = Config {
+            cache_dir: cache,
+            dry_run: false,
+        };
+        let mut daemon = Daemon::new(cfg, false, false, 60);
+
+        daemon.upsert_thumbnail(&link, &mut ws);
+
+        assert!(daemon.index.is_empty());
+        assert!(daemon.thumb_to_original.is_empty());
+        assert!(link.exists());
+    }
+
+    #[test]
+    fn purge_original_tree_removes_nested_entries() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache");
+        let cfg = Config {
+            cache_dir: cache,
+            dry_run: true,
+        };
+        let mut daemon = Daemon::new(cfg, false, true, 60);
+
+        let top = tmp.path().join("origdir");
+        let nested = top.join("sub");
+        let a = nested.join("a.txt");
+        let b = nested.join("b.txt");
+        daemon.index_insert(a, tmp.path().join("a.png"));
+        daemon.index_insert(b, tmp.path().join("b.png"));
+        assert_eq!(daemon.dir_refcount.get(&nested), Some(&2));
+
+        let (tx, _rx) = channel();
+        let watcher = RecommendedWatcher::new(tx, watcher_config()).unwrap();
+        let mut ws = WatchSet::new(watcher);
+        daemon.purge_original_tree(&top, &mut ws);
+
+        assert!(daemon.index.is_empty());
+        assert!(daemon.thumb_to_original.is_empty());
+        assert!(!daemon.dir_refcount.contains_key(&nested));
     }
 }
