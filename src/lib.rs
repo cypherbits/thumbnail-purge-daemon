@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 pub mod cache;
 pub mod daemon;
+pub mod lock;
 pub mod sweep;
 pub mod uri;
 pub mod watch;
