@@ -1,3 +1,9 @@
+## v0.6.0 - 2026-12-02
+
+### Otros
+- perf: debounce thumbnail create events
+
+
 ## v0.5.0 - 2026-12-02
 
 ### Otros
