@@ -532,7 +532,6 @@ fn watcher_config() -> NotifyConfig {
     NotifyConfig::default().with_event_kinds(
         EventKindMask::CREATE
             | EventKindMask::REMOVE
-            | EventKindMask::MODIFY_DATA
             | EventKindMask::MODIFY_NAME
             | EventKindMask::ACCESS_CLOSE,
     )
@@ -554,9 +553,9 @@ fn thumbnail_action(kind: &EventKind, path_exists: bool) -> ThumbAction {
                 ThumbAction::Remove
             }
         }
-        EventKind::Create(_)
-        | EventKind::Modify(ModifyKind::Data(_))
-        | EventKind::Access(AccessKind::Close(AccessMode::Write)) => ThumbAction::Upsert,
+        EventKind::Create(_) | EventKind::Access(AccessKind::Close(AccessMode::Write)) => {
+            ThumbAction::Upsert
+        }
         EventKind::Remove(_) => ThumbAction::Remove,
         _ => ThumbAction::Ignore,
     }
@@ -582,7 +581,7 @@ mod tests {
         assert!(!mask.intersects(EventKindMask::MODIFY_META));
         assert!(mask.intersects(EventKindMask::CREATE));
         assert!(mask.intersects(EventKindMask::REMOVE));
-        assert!(mask.intersects(EventKindMask::MODIFY_DATA));
+        assert!(!mask.intersects(EventKindMask::MODIFY_DATA));
         assert!(mask.intersects(EventKindMask::MODIFY_NAME));
         assert!(mask.intersects(EventKindMask::ACCESS_CLOSE));
     }
@@ -611,16 +610,17 @@ mod tests {
             ),
             ThumbAction::Ignore
         );
+        // Intermediate data writes are superseded by Close(Write).
+        assert_eq!(
+            thumbnail_action(&EventKind::Modify(ModifyKind::Data(DataChange::Any)), true),
+            ThumbAction::Ignore
+        );
     }
 
     #[test]
     fn thumbnail_action_handles_relevant_events() {
         assert_eq!(
             thumbnail_action(&EventKind::Create(CreateKind::File), true),
-            ThumbAction::Upsert
-        );
-        assert_eq!(
-            thumbnail_action(&EventKind::Modify(ModifyKind::Data(DataChange::Any)), true),
             ThumbAction::Upsert
         );
         assert_eq!(

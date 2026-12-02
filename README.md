@@ -3,7 +3,8 @@
 `thumbnail-purge-daemon` is a Rust daemon that automatically removes thumbnails from GNOME when the original files are deleted. It keeps your thumbnail cache clean and saves disk space, helping privacy too.
 
 ## Features
-- Periodically scans the GNOME thumbnail cache.
+- Watches the thumbnail cache and original parent directories with inotify for immediate cleanup.
+- Periodically scans the cache as a fallback (for overflow, watch-limit or missed-event cases).
 - Removes thumbnails whose original file no longer exists, based on the `Thumb::URI` PNG metadata.
 - Runs in the background as a per-user daemon.
 - Handles `normal`, `large`, `x-large`, `xx-large` and failed thumbnails.
