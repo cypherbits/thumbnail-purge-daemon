@@ -1,3 +1,9 @@
+## v0.4.3 - 2026-12-02
+
+### Fixes
+- fix: correct mount guard for removable drives
+
+
 ## v0.4.2 - 2026-12-02
 
 ### Fixes
