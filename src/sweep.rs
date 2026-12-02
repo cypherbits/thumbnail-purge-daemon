@@ -29,28 +29,39 @@ pub fn is_path_gone_safely(path: &Path) -> GoneStatus {
 }
 
 fn is_removable_prefix(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    s.starts_with("/media/") || s.starts_with("/mnt/") || s.starts_with("/run/media/")
+    path.starts_with("/media") || path.starts_with("/mnt") || path.starts_with("/run/media")
 }
 
 fn is_mounted(path: &Path) -> bool {
-    // Check if any mount point in /proc/self/mountinfo is a prefix of path
-    // (other than /)
-    let mount_points = read_mount_points();
-    let mut best: Option<&PathBuf> = None;
-    for mp in &mount_points {
-        if mp == &PathBuf::from("/") {
+    is_mounted_with(path, &read_mount_points())
+}
+
+/// Returns true when the nearest mount point containing `path` is a mount
+/// inside a removable-media root (for example `/run/media/user/USB`).
+///
+/// Ancestor mounts such as `/run` (tmpfs) or the removable root itself
+/// (`/media`, `/mnt`, `/run/media`) are not enough: if a USB device is
+/// unmounted, the path is still under `/run` but the device is not mounted.
+fn is_mounted_with(path: &Path, mount_points: &[PathBuf]) -> bool {
+    let mut best: Option<&Path> = None;
+    for mp in mount_points {
+        if mp == Path::new("/") {
             continue;
         }
-        if path.starts_with(mp) {
-            match best {
-                None => best = Some(mp),
-                Some(b) if mp.as_os_str().len() > b.as_os_str().len() => best = Some(mp),
-                _ => {}
-            }
+        if path.starts_with(mp)
+            && best.is_none_or(|b| mp.as_os_str().len() > b.as_os_str().len())
+        {
+            best = Some(mp);
         }
     }
-    best.is_some()
+    best.is_some_and(is_removable_mount_point)
+}
+
+fn is_removable_mount_point(mp: &Path) -> bool {
+    ["/media", "/mnt", "/run/media"].iter().any(|root| {
+        let root = Path::new(root);
+        mp.starts_with(root) && mp != root
+    })
 }
 
 fn read_mount_points() -> Vec<PathBuf> {
@@ -66,22 +77,7 @@ fn read_mount_points() -> Vec<PathBuf> {
         if fields.len() < 5 {
             continue;
         }
-        // find the separator "-" to know where optional fields end
-        let mut sep_idx = None;
-        for (i, f) in fields.iter().enumerate() {
-            if *f == "-" {
-                sep_idx = Some(i);
-                break;
-            }
-        }
-        let mp_field = if sep_idx.is_some_and(|s| s > 4) {
-            // mount point is field 5 (index 4), but optional fields may follow
-            // Actually mount_point is always field 5 (index 4) in the base fields
-            4
-        } else {
-            4
-        };
-        let mp = decode_mount_point(fields[mp_field]);
+        let mp = decode_mount_point(fields[4]);
         points.push(mp);
     }
     points
@@ -222,4 +218,60 @@ pub fn run(cfg: &crate::Config, dry_run: bool) -> Result<usize> {
         }
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removable_prefix_is_component_aware() {
+        assert!(is_removable_prefix(Path::new("/media/user/USB/file")));
+        assert!(is_removable_prefix(Path::new("/mnt/disk/file")));
+        assert!(is_removable_prefix(Path::new("/run/media/user/USB/file")));
+        assert!(!is_removable_prefix(Path::new("/media2/file")));
+        assert!(!is_removable_prefix(Path::new("/home/user/file")));
+    }
+
+    #[test]
+    fn mount_guard_ignores_parent_tmpfs() {
+        let mounts = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/run"),
+            PathBuf::from("/run/media"),
+        ];
+        assert!(!is_mounted_with(
+            Path::new("/run/media/user/USB/file"),
+            &mounts
+        ));
+    }
+
+    #[test]
+    fn mount_guard_accepts_device_mount() {
+        let mounts = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/run"),
+            PathBuf::from("/run/media/user/USB"),
+        ];
+        assert!(is_mounted_with(
+            Path::new("/run/media/user/USB/file"),
+            &mounts
+        ));
+    }
+
+    #[test]
+    fn mount_guard_ignores_removable_root_mount() {
+        let mounts = vec![PathBuf::from("/"), PathBuf::from("/mnt")];
+        assert!(!is_mounted_with(Path::new("/mnt/usb/file"), &mounts));
+    }
+
+    #[test]
+    fn mount_guard_accepts_mnt_device() {
+        let mounts = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/mnt"),
+            PathBuf::from("/mnt/usb"),
+        ];
+        assert!(is_mounted_with(Path::new("/mnt/usb/file"), &mounts));
+    }
 }
