@@ -1,3 +1,9 @@
+## v0.4.7 - 2026-12-02
+
+### Fixes
+- fix: reduce periodic sweep frequency and hot-path overhead
+
+
 ## v0.4.6 - 2026-12-02
 
 ### Fixes
