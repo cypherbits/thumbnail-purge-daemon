@@ -1,3 +1,9 @@
+## v0.4.5 - 2026-12-02
+
+### Fixes
+- fix: clean up refcounts and purge renamed directories
+
+
 ## v0.4.4 - 2026-12-02
 
 ### Fixes
