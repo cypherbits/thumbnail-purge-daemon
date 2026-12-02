@@ -177,11 +177,21 @@ impl Daemon {
     }
 
     fn scan_cache_dir(&mut self, dir: &Path, ws: &mut WatchSet, purge: bool) -> anyhow::Result<()> {
-        let files = cache::list_single_dir(dir)?;
-        let mut seen = HashSet::with_capacity(files.len());
+        // Store only the fixed-size names seen in this directory. This keeps
+        // the sweep memory proportional to the filenames rather than holding
+        // a second copy of every full thumbnail path.
+        let mut seen: HashSet<[u8; 36]> = HashSet::new();
 
-        for file in files {
+        cache::visit_single_dir(dir, |file| {
             let path = file.path;
+            if let Some(key) = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(thumbnail_name_key)
+            {
+                seen.insert(key);
+            }
+
             // The sweep sees the current state; a pending Create for this
             // path is no longer needed.
             self.pending_upserts.remove(&path);
@@ -193,8 +203,7 @@ impl Daemon {
             // Unchanged thumbnails are already indexed. Avoid opening and
             // decoding them again on every periodic sweep.
             if known == Some(file.fingerprint) {
-                seen.insert(path);
-                continue;
+                return;
             }
 
             let uri = match cache::read_thumb_uri(&path) {
@@ -203,16 +212,14 @@ impl Daemon {
                     // A previously indexed thumbnail that can no longer be
                     // read (or lost its URI) is no longer a valid entry.
                     self.remove_indexed_thumb(&path, ws);
-                    seen.insert(path);
-                    continue;
+                    return;
                 }
             };
             let orig = match uri::decode(&uri) {
                 Ok(orig) => orig,
                 Err(_) => {
                     self.remove_indexed_thumb(&path, ws);
-                    seen.insert(path);
-                    continue;
+                    return;
                 }
             };
             match sweep::is_path_gone_safely(&orig) {
@@ -227,21 +234,27 @@ impl Daemon {
                     if let Some(parent) = orig.parent() {
                         ws.add(parent);
                     }
-                    if let Some(old_parent) =
-                        self.index_insert(orig, path.clone(), file.fingerprint)
-                    {
+                    if let Some(old_parent) = self.index_insert(orig, path, file.fingerprint) {
                         ws.remove(&old_parent);
                     }
                 }
             }
-            seen.insert(path);
-        }
+        })?;
 
         // Files removed from this directory disappear from the index.
         let stale: Vec<PathBuf> = self
             .thumb_to_original
             .keys()
-            .filter(|thumb| thumb.parent() == Some(dir) && !seen.contains(thumb.as_path()))
+            .filter(|thumb| {
+                if thumb.parent() != Some(dir) {
+                    return false;
+                }
+                thumb
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(thumbnail_name_key)
+                    .is_none_or(|key| !seen.contains(&key))
+            })
             .cloned()
             .collect();
         for thumb in stale {
@@ -639,6 +652,16 @@ impl Daemon {
     }
 }
 
+fn thumbnail_name_key(name: &str) -> Option<[u8; 36]> {
+    let bytes = name.as_bytes();
+    if bytes.len() != 36 {
+        return None;
+    }
+    let mut key = [0u8; 36];
+    key.copy_from_slice(bytes);
+    Some(key)
+}
+
 /// Event kinds the daemon needs.
 ///
 /// Access events are deliberately excluded: the daemon itself opens watched
@@ -712,6 +735,12 @@ mod tests {
         let mut png_writer = encoder.write_header().unwrap();
         png_writer.write_image_data(&[0, 0, 0, 0]).unwrap();
         png_writer.finish().unwrap();
+    }
+
+    #[test]
+    fn thumbnail_name_key_is_fixed_size() {
+        assert_eq!(thumbnail_name_key(&"a".repeat(36)), Some([b'a'; 36]));
+        assert_eq!(thumbnail_name_key("short"), None);
     }
 
     #[test]

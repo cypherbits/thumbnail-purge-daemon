@@ -147,14 +147,16 @@ pub fn read_thumb_uri(path: &Path) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// List thumbnail candidates in a single directory without opening them.
-pub fn list_single_dir(dir: &Path) -> Result<Vec<ThumbFile>> {
-    let mut files = Vec::new();
+/// Visit thumbnail candidates in a single directory without opening them.
+pub(crate) fn visit_single_dir<F>(dir: &Path, mut visit: F) -> Result<()>
+where
+    F: FnMut(ThumbFile),
+{
     let read_dir = match fs::read_dir(dir) {
         Ok(rd) => rd,
         // The directory disappeared between discovery and scanning. Its
         // thumbnails are gone too, so an empty directory is the right view.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(anyhow::anyhow!("read_dir {}: {}", dir.display(), e)),
     };
     for entry in read_dir.flatten() {
@@ -176,25 +178,32 @@ pub fn list_single_dir(dir: &Path) -> Result<Vec<ThumbFile>> {
         if meta.len() > 16 * 1024 * 1024 {
             continue;
         }
-        files.push(ThumbFile {
+        visit(ThumbFile {
             path,
             fingerprint: FileFingerprint::from_metadata(&meta),
         });
     }
+    Ok(())
+}
+
+/// List thumbnail candidates in a single directory without opening them.
+pub fn list_single_dir(dir: &Path) -> Result<Vec<ThumbFile>> {
+    let mut files = Vec::new();
+    visit_single_dir(dir, |file| files.push(file))?;
     Ok(files)
 }
 
 /// Scan a single directory for thumbnail entries.
 pub fn scan_single_dir(dir: &Path) -> Result<Vec<ThumbEntry>> {
     let mut entries = Vec::new();
-    for file in list_single_dir(dir)? {
+    visit_single_dir(dir, |file| {
         if let Some(uri) = read_thumb_uri(&file.path).ok().flatten() {
             entries.push(ThumbEntry {
                 path: file.path,
                 original_uri: Some(uri),
             });
         }
-    }
+    })?;
     Ok(entries)
 }
 
