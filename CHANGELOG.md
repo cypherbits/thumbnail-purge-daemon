@@ -1,3 +1,9 @@
+## v0.7.0 - 2026-12-02
+
+### Features
+- feat: add single-instance lock
+
+
 ## v0.6.0 - 2026-12-02
 
 ### Otros
