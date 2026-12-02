@@ -1,4 +1,11 @@
 #!/bin/sh
 set -e
-systemctl --global disable thumbnail-purge-daemon.service || true
+
+# Leave the service alone during upgrades; only clean up on removal/purge.
+case "$1" in
+    remove|purge)
+        systemctl --global disable thumbnail-purge-daemon.service || true
+        ;;
+esac
+
 exit 0

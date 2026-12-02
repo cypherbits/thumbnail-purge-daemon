@@ -5,8 +5,6 @@ Description=Thumbnail purge daemon
 ExecStart=/usr/bin/thumbnail-purge-daemon --purge-on-start --interval 900
 Restart=on-failure
 RestartSec=5s
-RuntimeDirectory=thumbnail-purge
-RuntimeDirectoryMode=0700
 
 [Install]
 WantedBy=default.target

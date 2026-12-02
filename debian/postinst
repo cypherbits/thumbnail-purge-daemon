@@ -1,4 +1,10 @@
 #!/bin/sh
 set -e
-systemctl --global enable thumbnail-purge-daemon.service || true
+
+# Enable the user service on first install only. Upgrades must not override a
+# user who deliberately disabled it.
+if [ "$1" = configure ] && [ -z "$2" ]; then
+    systemctl --global enable thumbnail-purge-daemon.service || true
+fi
+
 exit 0
