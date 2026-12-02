@@ -18,28 +18,24 @@ log = "0.4"
 env_logger = "0.11"
 libc = "0.2"
 
-# Debug profile (development) with maximum optimizations
+# Development profile: fast rebuilds for tests and local iteration.
 [profile.dev]
-opt-level = 3             # Highest optimization level for dev builds
-debug = true              # Keep debug symbols for debugging
-overflow-checks = true    # Enable integer overflow checks
-lto = true                # Enable Link Time Optimization
-codegen-units = 1         # Single codegen unit for better optimizations
-panic = "unwind"         # Unwind on panic for backtraces
-incremental = false       # Disable incremental compilation for consistency
-split-debuginfo = "packed" # Pack debug info separately
+opt-level = 1
+debug = true
+overflow-checks = true
+panic = "unwind"
+incremental = true
 
-# Release profile (production) with all optimizations
+# Release profile (production) with all optimizations.
 [profile.release]
-opt-level = 3             # Highest optimization level
-debug = false             # No debug symbols
-overflow-checks = false   # Disable overflow checks for performance
-lto = "fat"             # Full Link Time Optimization
-codegen-units = 1         # Single codegen unit for best code generation
-panic = "abort"          # Abort on panic to reduce binary size and improve performance
-incremental = false       # Disable incremental compilation
-split-debuginfo = "unpacked" # Remove debug info from the binary
-strip = "symbols"        # Strip symbols from the final binary
+opt-level = 3
+debug = false
+overflow-checks = false
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+incremental = false
+strip = "symbols"
 
 [package.metadata.deb]
 assets = [

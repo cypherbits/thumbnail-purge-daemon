@@ -4,9 +4,9 @@
 
 ## Features
 - Watches the thumbnail cache and original parent directories with inotify for immediate cleanup.
-- Periodically scans the cache as a fallback (for overflow, watch-limit or missed-event cases).
+- Periodically reconciles the cache as a fallback (for overflow, watch-limit or missed-event cases); unchanged thumbnails are checked by metadata and not opened again.
 - Removes thumbnails whose original file no longer exists, based on the `Thumb::URI` PNG metadata.
-- Runs in the background as a per-user daemon.
+- Runs in the background as a per-user daemon and enforces a single instance per user.
 - Handles `normal`, `large`, `x-large`, `xx-large` and failed thumbnails.
 - Respects `XDG_CACHE_HOME`.
 
