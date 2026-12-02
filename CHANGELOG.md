@@ -1,3 +1,9 @@
+## v0.5.0 - 2026-12-02
+
+### Otros
+- perf: reconcile cache index incrementally
+
+
 ## v0.4.12 - 2026-12-02
 
 ### Fixes
