@@ -274,7 +274,7 @@ impl Daemon {
     }
 
     fn is_cache_path(&self, path: &Path) -> bool {
-        path.starts_with(self.cache_root())
+        path.starts_with(&self.cfg.cache_dir)
     }
 
     fn handle_cache_event(&mut self, ws: &mut WatchSet, path: &Path, kind: &EventKind) {
@@ -426,12 +426,12 @@ impl Daemon {
         }
     }
 
-    fn remove_orphan_thumbnail(&mut self, thumb: &Path) {
+    fn remove_orphan_thumbnail(&self, thumb: &Path) {
         if self.dry_run {
             info!("Would remove thumbnail: {}", thumb.display());
             return;
         }
-        match sweep::remove_thumbnail(thumb, &self.cache_root()) {
+        match sweep::remove_thumbnail(thumb, &self.cfg.cache_dir) {
             Ok(true) => {}
             Ok(false) => debug!("thumbnail removal skipped: {}", thumb.display()),
             Err(e) => warn!("thumbnail removal failed for {}: {}", thumb.display(), e),
