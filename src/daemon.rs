@@ -2,7 +2,7 @@ use crate::cache;
 use crate::sweep;
 use crate::uri;
 use crate::watch::WatchSet;
-use crate::{Config, is_thumbnail_filename};
+use crate::{is_thumbnail_filename, Config};
 use log::{debug, info, warn};
 use notify::event::{AccessKind, AccessMode, ModifyKind, RemoveKind};
 use notify::{
@@ -141,12 +141,7 @@ impl Daemon {
         ws.sync(&desired);
     }
 
-    fn scan_cache_dir(
-        &mut self,
-        dir: &Path,
-        ws: &mut WatchSet,
-        purge: bool,
-    ) -> anyhow::Result<()> {
+    fn scan_cache_dir(&mut self, dir: &Path, ws: &mut WatchSet, purge: bool) -> anyhow::Result<()> {
         let entries = cache::scan_single_dir(dir)?;
         for entry in entries {
             let Some(uri) = &entry.original_uri else {
@@ -571,8 +566,8 @@ fn thumbnail_action(kind: &EventKind, path_exists: bool) -> ThumbAction {
 mod tests {
     use super::*;
     use notify::event::{
-        AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RenameMode,
-        RemoveKind,
+        AccessKind, AccessMode, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind,
+        RenameMode,
     };
     use notify::RecursiveMode;
     use std::fs;
@@ -603,7 +598,10 @@ mod tests {
             ThumbAction::Ignore
         );
         assert_eq!(
-            thumbnail_action(&EventKind::Access(AccessKind::Close(AccessMode::Read)), true),
+            thumbnail_action(
+                &EventKind::Access(AccessKind::Close(AccessMode::Read)),
+                true
+            ),
             ThumbAction::Ignore
         );
         assert_eq!(
@@ -734,9 +732,7 @@ mod tests {
         let (tx, _rx) = channel();
         let watcher = RecommendedWatcher::new(tx, watcher_config()).unwrap();
         let mut ws = WatchSet::new(watcher);
-        let cfg = Config {
-            cache_dir: cache,
-        };
+        let cfg = Config { cache_dir: cache };
         let mut daemon = Daemon::new(cfg, false, false, 60);
 
         daemon.upsert_thumbnail(&link, &mut ws);
@@ -750,9 +746,7 @@ mod tests {
     fn purge_original_tree_removes_nested_entries() {
         let tmp = tempfile::TempDir::new().unwrap();
         let cache = tmp.path().join("cache");
-        let cfg = Config {
-            cache_dir: cache,
-        };
+        let cfg = Config { cache_dir: cache };
         let mut daemon = Daemon::new(cfg, false, true, 60);
 
         let top = tmp.path().join("origdir");

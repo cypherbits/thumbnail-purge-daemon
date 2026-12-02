@@ -48,9 +48,7 @@ fn is_mounted_with(path: &Path, mount_points: &[PathBuf]) -> bool {
         if mp == Path::new("/") {
             continue;
         }
-        if path.starts_with(mp)
-            && best.is_none_or(|b| mp.as_os_str().len() > b.as_os_str().len())
-        {
+        if path.starts_with(mp) && best.is_none_or(|b| mp.as_os_str().len() > b.as_os_str().len()) {
             best = Some(mp);
         }
     }
@@ -128,7 +126,10 @@ pub fn remove_thumbnail(thumb_path: &Path, cache_root: &Path) -> Result<bool> {
         Err(_) => return Ok(false),
     };
     if !canonical_parent.starts_with(&canonical_root) {
-        warn!("thumbnail not under cache root, skipping: {}", thumb_path.display());
+        warn!(
+            "thumbnail not under cache root, skipping: {}",
+            thumb_path.display()
+        );
         return Ok(false);
     }
     // Check it's a regular file, not a symlink.
@@ -182,7 +183,11 @@ pub fn remove_thumbnail(thumb_path: &Path, cache_root: &Path) -> Result<bool> {
         // Someone else removed it; the cache is clean either way.
         return Ok(true);
     }
-    warn!("Failed to remove thumbnail {}: {}", thumb_path.display(), err);
+    warn!(
+        "Failed to remove thumbnail {}: {}",
+        thumb_path.display(),
+        err
+    );
     Ok(false)
 }
 
@@ -198,22 +203,20 @@ pub fn run(cfg: &crate::Config, dry_run: bool) -> Result<usize> {
     for entry in entries {
         if let Some(uri) = &entry.original_uri {
             match uri::decode(uri) {
-                Ok(path) => {
-                    match is_path_gone_safely(&path) {
-                        GoneStatus::Gone => {
-                            if dry_run {
-                                info!("Would remove thumbnail: {}", entry.path.display());
-                                removed += 1;
-                            } else if remove_thumbnail(&entry.path, cache_root)? {
-                                removed += 1;
-                            }
-                        }
-                        GoneStatus::Exists => {}
-                        GoneStatus::Unknown => {
-                            debug!("Skipping (unknown status): {}", entry.path.display());
+                Ok(path) => match is_path_gone_safely(&path) {
+                    GoneStatus::Gone => {
+                        if dry_run {
+                            info!("Would remove thumbnail: {}", entry.path.display());
+                            removed += 1;
+                        } else if remove_thumbnail(&entry.path, cache_root)? {
+                            removed += 1;
                         }
                     }
-                }
+                    GoneStatus::Exists => {}
+                    GoneStatus::Unknown => {
+                        debug!("Skipping (unknown status): {}", entry.path.display());
+                    }
+                },
                 Err(e) => {
                     debug!("Failed to decode URI '{}': {}", uri, e);
                 }

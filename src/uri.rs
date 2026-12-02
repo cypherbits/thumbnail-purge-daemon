@@ -19,7 +19,9 @@ pub fn decode(uri: &str) -> Result<PathBuf> {
     if url.query().is_some() || url.fragment().is_some() {
         anyhow::bail!("URI has query or fragment");
     }
-    let path = url.to_file_path().map_err(|_| anyhow::anyhow!("invalid file path"))?;
+    let path = url
+        .to_file_path()
+        .map_err(|_| anyhow::anyhow!("invalid file path"))?;
     let bytes = path.as_os_str().as_bytes();
     if bytes.contains(&0) {
         anyhow::bail!("path contains NUL");

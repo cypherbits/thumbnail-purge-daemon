@@ -10,7 +10,8 @@ fn make_png_with_uri(path: &Path, uri: &str) {
     let mut enc = Encoder::new(w, 1, 1);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
-    enc.add_text_chunk("Thumb::URI".to_string(), uri.to_string()).unwrap();
+    enc.add_text_chunk("Thumb::URI".to_string(), uri.to_string())
+        .unwrap();
     let mut writer = enc.write_header().unwrap();
     writer.write_image_data(&[0u8, 0, 0, 0]).unwrap();
     writer.finish().unwrap();
@@ -35,9 +36,13 @@ fn uri_reject_remote() {
 
 #[test]
 fn is_thumbnail_filename() {
-    assert!(tpd::is_thumbnail_filename("0123456789abcdef0123456789abcdef.png"));
+    assert!(tpd::is_thumbnail_filename(
+        "0123456789abcdef0123456789abcdef.png"
+    ));
     assert!(!tpd::is_thumbnail_filename("short.png"));
-    assert!(!tpd::is_thumbnail_filename("0123456789abcdef0123456789abcdef.jpg"));
+    assert!(!tpd::is_thumbnail_filename(
+        "0123456789abcdef0123456789abcdef.jpg"
+    ));
 }
 
 #[test]
@@ -102,7 +107,10 @@ fn sweep_skips_missing_uri() {
     let normal = cache.join("normal");
     fs::create_dir_all(&normal).unwrap();
     // PNG without Thumb::URI
-    make_png_with_uri(&normal.join("aabbccdd11223344aabbccdd11223344.png"), "no-uri");
+    make_png_with_uri(
+        &normal.join("aabbccdd11223344aabbccdd11223344.png"),
+        "no-uri",
+    );
     // Actually write a png without the chunk
     let p = normal.join("11223344aabbccdd11223344aabbccdd.png");
     // write minimal png without text
@@ -181,7 +189,10 @@ fn read_thumb_uri_works() {
     let tmp = TempDir::new().unwrap();
     let p = tmp.path().join("t.png");
     make_png_with_uri(&p, "file:///tmp/x.jpg");
-    assert_eq!(tpd::read_thumb_uri(&p).unwrap(), Some("file:///tmp/x.jpg".to_string()));
+    assert_eq!(
+        tpd::read_thumb_uri(&p).unwrap(),
+        Some("file:///tmp/x.jpg".to_string())
+    );
 }
 
 #[test]
