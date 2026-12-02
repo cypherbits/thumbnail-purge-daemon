@@ -54,7 +54,9 @@ pub fn is_thumbnail_filename(name: &str) -> bool {
 pub fn read_thumb_uri(path: &Path) -> Result<Option<String>> {
     let file = fs::File::open(path).context("open thumbnail")?;
     let reader = BufReader::new(file);
-    let limits = Limits { bytes: 8 * 1024 * 1024 }; // 8 MiB cap
+    let limits = Limits {
+        bytes: 8 * 1024 * 1024,
+    }; // 8 MiB cap
     let decoder = Decoder::new_with_limits(reader, limits);
     let reader = decoder.read_info().context("read png info")?;
     let info = reader.info();
@@ -75,13 +77,7 @@ pub fn scan_single_dir(dir: &Path) -> Result<Vec<ThumbEntry>> {
         // The directory disappeared between discovery and scanning. Its
         // thumbnails are gone too, so an empty directory is the right view.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
-        Err(e) => {
-            return Err(anyhow::anyhow!(
-                "read_dir {}: {}",
-                dir.display(),
-                e
-            ))
-        }
+        Err(e) => return Err(anyhow::anyhow!("read_dir {}: {}", dir.display(), e)),
     };
     for entry in read_dir.flatten() {
         let path = entry.path();
