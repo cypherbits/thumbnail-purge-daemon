@@ -1,3 +1,9 @@
+## v0.4.11 - 2026-12-02
+
+### Fixes
+- fix: skip intermediate write events and clean up hot path
+
+
 ## v0.4.10 - 2026-12-02
 
 ### Fixes
