@@ -1,3 +1,9 @@
+## v0.4.2 - 2026-12-02
+
+### Fixes
+- fix: stop inotify access-event feedback loop
+
+
 ## v0.4.1 - 2026-12-01
 
 ### Fixes
