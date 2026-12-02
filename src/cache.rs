@@ -3,6 +3,7 @@ use png::Decoder;
 use png::Limits;
 use std::fs;
 use std::io::BufReader;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// A thumbnail entry found in the cache.
@@ -10,6 +11,55 @@ use std::path::{Path, PathBuf};
 pub struct ThumbEntry {
     pub path: PathBuf,
     pub original_uri: Option<String>,
+}
+
+/// Metadata used to detect whether a thumbnail changed since it was indexed.
+///
+/// `ctime` is included because it changes on every write, even if the writer
+/// preserves `mtime`. It cannot be set directly by userspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFingerprint {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileFingerprint {
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn zero() -> Self {
+        Self {
+            dev: 0,
+            ino: 0,
+            size: 0,
+            mtime: 0,
+            mtime_nsec: 0,
+            ctime: 0,
+            ctime_nsec: 0,
+        }
+    }
+}
+
+/// A thumbnail candidate found by listing a cache directory.
+#[derive(Debug)]
+pub struct ThumbFile {
+    pub path: PathBuf,
+    pub fingerprint: FileFingerprint,
 }
 
 /// The sizes GNOME uses for thumbnails.
@@ -50,8 +100,21 @@ pub fn is_thumbnail_filename(name: &str) -> bool {
     name[..32].chars().all(|c| c.is_ascii_hexdigit())
 }
 
+#[cfg(test)]
+thread_local! {
+    static PNG_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn read_count() -> usize {
+    PNG_READS.with(std::cell::Cell::get)
+}
+
 /// Read the Thumb::URI from a PNG thumbnail file.
 pub fn read_thumb_uri(path: &Path) -> Result<Option<String>> {
+    #[cfg(test)]
+    PNG_READS.with(|count| count.set(count.get() + 1));
+
     let file = fs::File::open(path).context("open thumbnail")?;
     let reader = BufReader::new(file);
     let limits = Limits {
@@ -84,14 +147,14 @@ pub fn read_thumb_uri(path: &Path) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Scan a single directory for thumbnail entries.
-pub fn scan_single_dir(dir: &Path) -> Result<Vec<ThumbEntry>> {
-    let mut entries = Vec::new();
+/// List thumbnail candidates in a single directory without opening them.
+pub fn list_single_dir(dir: &Path) -> Result<Vec<ThumbFile>> {
+    let mut files = Vec::new();
     let read_dir = match fs::read_dir(dir) {
         Ok(rd) => rd,
         // The directory disappeared between discovery and scanning. Its
         // thumbnails are gone too, so an empty directory is the right view.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(files),
         Err(e) => return Err(anyhow::anyhow!("read_dir {}: {}", dir.display(), e)),
     };
     for entry in read_dir.flatten() {
@@ -113,9 +176,21 @@ pub fn scan_single_dir(dir: &Path) -> Result<Vec<ThumbEntry>> {
         if meta.len() > 16 * 1024 * 1024 {
             continue;
         }
-        if let Some(uri) = read_thumb_uri(&path).ok().flatten() {
+        files.push(ThumbFile {
+            path,
+            fingerprint: FileFingerprint::from_metadata(&meta),
+        });
+    }
+    Ok(files)
+}
+
+/// Scan a single directory for thumbnail entries.
+pub fn scan_single_dir(dir: &Path) -> Result<Vec<ThumbEntry>> {
+    let mut entries = Vec::new();
+    for file in list_single_dir(dir)? {
+        if let Some(uri) = read_thumb_uri(&file.path).ok().flatten() {
             entries.push(ThumbEntry {
-                path,
+                path: file.path,
                 original_uri: Some(uri),
             });
         }
