@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+/// A newly created thumbnail is usually followed by `Close(Write)` a few
+/// milliseconds later. Waiting briefly lets the daemon read the finished file
+/// once instead of parsing an incomplete PNG on `Create` and again on close.
+const UPSERT_DEBOUNCE: Duration = Duration::from_millis(200);
+
 #[derive(Debug, Clone)]
 struct ThumbRecord {
     original: PathBuf,
@@ -31,6 +36,8 @@ pub struct Daemon {
     thumb_to_original: HashMap<PathBuf, ThumbRecord>,
     // refcount of original parent dirs
     dir_refcount: HashMap<PathBuf, usize>,
+    // thumbnail path -> deadline for a deferred Create upsert
+    pending_upserts: HashMap<PathBuf, Instant>,
 }
 
 impl Daemon {
@@ -43,6 +50,7 @@ impl Daemon {
             index: HashMap::new(),
             thumb_to_original: HashMap::new(),
             dir_refcount: HashMap::new(),
+            pending_upserts: HashMap::new(),
         }
     }
 
@@ -76,12 +84,20 @@ impl Daemon {
 
         loop {
             let now = Instant::now();
+            self.flush_pending_upserts(&mut watch_set, now);
             if now >= next_sweep {
                 self.run_sweep(&mut watch_set);
                 next_sweep = Instant::now() + interval;
             }
-            let remaining = next_sweep.saturating_duration_since(Instant::now());
-            let timeout = remaining.max(Duration::from_millis(100));
+            let deadline = self
+                .pending_upserts
+                .values()
+                .min()
+                .copied()
+                .map_or(next_sweep, |pending| pending.min(next_sweep));
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
             match rx.recv_timeout(timeout) {
                 Ok(Ok(event)) => {
                     self.handle_event(&mut watch_set, &event);
@@ -95,6 +111,19 @@ impl Daemon {
                     return Err(anyhow::anyhow!("watcher channel disconnected"));
                 }
             }
+        }
+    }
+
+    fn flush_pending_upserts(&mut self, ws: &mut WatchSet, now: Instant) {
+        let due: Vec<PathBuf> = self
+            .pending_upserts
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in due {
+            self.pending_upserts.remove(&path);
+            self.upsert_thumbnail(&path, ws);
         }
     }
 
@@ -153,6 +182,9 @@ impl Daemon {
 
         for file in files {
             let path = file.path;
+            // The sweep sees the current state; a pending Create for this
+            // path is no longer needed.
+            self.pending_upserts.remove(&path);
             let known = self
                 .thumb_to_original
                 .get(&path)
@@ -328,8 +360,10 @@ impl Daemon {
     }
 
     fn handle_event(&mut self, ws: &mut WatchSet, event: &Event) {
-        // Overflow / rescan
+        // Overflow / rescan. The sweep below scans every cache directory, so
+        // pending Create events are already covered.
         if event.need_rescan() {
+            self.pending_upserts.clear();
             self.run_sweep(ws);
             return;
         }
@@ -407,8 +441,19 @@ impl Daemon {
             _ => thumbnail_action(kind, true),
         };
         match action {
-            ThumbAction::Upsert => self.upsert_thumbnail(path, ws),
+            ThumbAction::Upsert => {
+                if matches!(kind, EventKind::Create(_)) {
+                    // Defer Create briefly: a following Close(Write) is the
+                    // point where the file is complete.
+                    self.pending_upserts
+                        .insert(path.to_path_buf(), Instant::now() + UPSERT_DEBOUNCE);
+                } else {
+                    self.pending_upserts.remove(path);
+                    self.upsert_thumbnail(path, ws);
+                }
+            }
             ThumbAction::Remove => {
+                self.pending_upserts.remove(path);
                 if let Some(parent) = self.index_remove(path) {
                     ws.remove(&parent);
                 }
@@ -1014,6 +1059,105 @@ mod tests {
         daemon.run_sweep(&mut ws);
         assert_eq!(daemon.index.get(&original).map(Vec::len), Some(1));
         fs::rename(&moved, &cache).unwrap();
+    }
+
+    #[test]
+    fn create_close_is_coalesced_into_one_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", original.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        let reads = cache::read_count();
+
+        daemon.handle_cache_event(&mut ws, &thumb, &EventKind::Create(CreateKind::File));
+        assert!(daemon.pending_upserts.contains_key(&thumb));
+        assert!(daemon.index.is_empty());
+        assert_eq!(cache::read_count(), reads);
+
+        daemon.handle_cache_event(
+            &mut ws,
+            &thumb,
+            &EventKind::Access(AccessKind::Close(AccessMode::Write)),
+        );
+        assert!(!daemon.pending_upserts.contains_key(&thumb));
+        assert_eq!(cache::read_count(), reads + 1);
+        assert_eq!(daemon.index.get(&original).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn pending_create_is_flushed_after_the_debounce() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", original.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        let reads = cache::read_count();
+        daemon.handle_cache_event(&mut ws, &thumb, &EventKind::Create(CreateKind::File));
+        assert_eq!(cache::read_count(), reads);
+
+        daemon.flush_pending_upserts(
+            &mut ws,
+            Instant::now() + UPSERT_DEBOUNCE + Duration::from_millis(1),
+        );
+        assert!(daemon.pending_upserts.is_empty());
+        assert_eq!(cache::read_count(), reads + 1);
+        assert_eq!(daemon.index.get(&original).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn remove_cancels_a_pending_create() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", original.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        daemon.handle_cache_event(&mut ws, &thumb, &EventKind::Create(CreateKind::File));
+        assert!(daemon.pending_upserts.contains_key(&thumb));
+
+        fs::remove_file(&thumb).unwrap();
+        daemon.handle_cache_event(&mut ws, &thumb, &EventKind::Remove(RemoveKind::File));
+        assert!(daemon.pending_upserts.is_empty());
+        assert!(daemon.index.is_empty());
     }
 
     #[test]
