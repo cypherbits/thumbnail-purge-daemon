@@ -71,7 +71,7 @@ fn print_help() {
 }
 
 fn main() -> Result<()> {
-    env_logger::init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let args = parse_args();
 
@@ -82,9 +82,11 @@ fn main() -> Result<()> {
     cfg.dry_run = args.dry_run;
 
     if args.once {
-        match tpd::sweep_once(&cfg, args.dry_run) {
-            Ok(n) => info!("Sweep removed {} thumbnails", n),
-            Err(e) => warn!("Sweep error: {}", e),
+        let removed = tpd::sweep_once(&cfg, args.dry_run)?;
+        if args.dry_run {
+            info!("Would remove {} thumbnail(s)", removed);
+        } else {
+            info!("Sweep removed {} thumbnail(s)", removed);
         }
         return Ok(());
     }
@@ -94,7 +96,8 @@ fn main() -> Result<()> {
         info!("Thumbnail purge daemon running (sweep only, interval {}s)", args.interval);
         if args.purge_on_start {
             match tpd::sweep_once(&cfg, args.dry_run) {
-                Ok(n) => info!("Initial sweep removed {} thumbnails", n),
+                Ok(n) if args.dry_run => info!("Would remove {} thumbnail(s) at startup", n),
+                Ok(n) => info!("Initial sweep removed {} thumbnail(s)", n),
                 Err(e) => warn!("Initial sweep error: {}", e),
             }
         }
@@ -102,7 +105,8 @@ fn main() -> Result<()> {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(interval));
             match tpd::sweep_once(&cfg, args.dry_run) {
-                Ok(n) if n > 0 => info!("Sweep removed {} thumbnails", n),
+                Ok(n) if n > 0 && args.dry_run => info!("Would remove {} thumbnail(s)", n),
+                Ok(n) if n > 0 => info!("Sweep removed {} thumbnail(s)", n),
                 Ok(_) => {}
                 Err(e) => warn!("Sweep error: {}", e),
             }
