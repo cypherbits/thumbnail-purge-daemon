@@ -1,5 +1,6 @@
 use anyhow::Result;
 use log::{debug, info, warn};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,13 +14,147 @@ pub enum GoneStatus {
     Unknown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MountEntry {
+    id: u64,
+    point: PathBuf,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MountTable {
+    entries: Vec<MountEntry>,
+}
+
+impl MountTable {
+    pub(crate) fn read() -> Self {
+        let content = match fs::read_to_string("/proc/self/mountinfo") {
+            Ok(content) => content,
+            Err(e) => {
+                debug!("could not read /proc/self/mountinfo: {}", e);
+                return Self::default();
+            }
+        };
+        Self::parse(&content)
+    }
+
+    fn parse(content: &str) -> Self {
+        let mut entries = Vec::new();
+        for line in content.lines() {
+            let mut fields = line.split_whitespace();
+            let Some(id) = fields.next().and_then(|value| value.parse().ok()) else {
+                continue;
+            };
+            // Skip parent id, major:minor and root. The next field is the
+            // mount point.
+            if fields.next().is_none() || fields.next().is_none() || fields.next().is_none() {
+                continue;
+            }
+            let Some(point) = fields.next() else {
+                continue;
+            };
+            entries.push(MountEntry {
+                id,
+                point: decode_mount_point(point),
+            });
+        }
+        Self { entries }
+    }
+
+    fn nearest(&self, path: &Path) -> Option<&MountEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| path.starts_with(&entry.point))
+            .max_by_key(|entry| entry.point.as_os_str().len())
+    }
+
+    fn entry_at(&self, point: &Path) -> Option<&MountEntry> {
+        self.entries.iter().find(|entry| entry.point == point)
+    }
+
+    /// Returns true when the nearest mount point containing `path` is a mount
+    /// inside a removable-media root (for example `/run/media/user/USB`).
+    ///
+    /// Ancestor mounts such as `/run` (tmpfs) or the removable root itself
+    /// (`/media`, `/mnt`, `/run/media`) are not enough: if a USB device is
+    /// unmounted, the path is still under `/run` but the device is not mounted.
+    fn is_removable_mounted(&self, path: &Path) -> bool {
+        self.nearest(path)
+            .is_some_and(|entry| is_removable_mount_point(&entry.point))
+    }
+
+    #[cfg(test)]
+    fn from_points(points: &[&str]) -> Self {
+        Self {
+            entries: points
+                .iter()
+                .enumerate()
+                .map(|(index, point)| MountEntry {
+                    id: index as u64 + 1,
+                    point: PathBuf::from(point),
+                })
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
+    fn from_entries(entries: &[(u64, &str)]) -> Self {
+        Self {
+            entries: entries
+                .iter()
+                .map(|(id, point)| MountEntry {
+                    id: *id,
+                    point: PathBuf::from(point),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Remembers the mounts seen by this daemon. A mount that was present when
+/// the daemon started and later disappeared must not make its original files
+/// look deleted.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MountTracker {
+    known: HashMap<PathBuf, u64>,
+}
+
+impl MountTracker {
+    pub(crate) fn refresh(&mut self, mounts: &MountTable) {
+        for entry in &mounts.entries {
+            self.known.insert(entry.point.clone(), entry.id);
+        }
+    }
+
+    fn has_missing_known_mount(&self, path: &Path, mounts: &MountTable) -> bool {
+        self.known.iter().any(|(point, id)| {
+            path.starts_with(point)
+                && mounts
+                    .entry_at(point)
+                    .is_none_or(|current| current.id != *id)
+        })
+    }
+}
+
 /// Check if a path is gone safely.
 pub fn is_path_gone_safely(path: &Path) -> GoneStatus {
+    let mounts = MountTable::read();
+    is_path_gone_safely_with_mounts(path, &mounts, None)
+}
+
+pub(crate) fn is_path_gone_safely_with_mounts(
+    path: &Path,
+    mounts: &MountTable,
+    tracker: Option<&MountTracker>,
+) -> GoneStatus {
     match fs::metadata(path) {
         Ok(_) => GoneStatus::Exists,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // Check mount guard for removable paths
-            if is_removable_prefix(path) && !is_mounted(path) {
+            if tracker.is_some_and(|tracker| tracker.has_missing_known_mount(path, mounts)) {
+                return GoneStatus::Unknown;
+            }
+            // Keep the existing removable-media guard as a fallback for
+            // callers without a mount history (for example --once).
+            if is_removable_prefix(path) && !mounts.is_removable_mounted(path) {
                 return GoneStatus::Unknown;
             }
             GoneStatus::Gone
@@ -32,53 +167,11 @@ fn is_removable_prefix(path: &Path) -> bool {
     path.starts_with("/media") || path.starts_with("/mnt") || path.starts_with("/run/media")
 }
 
-fn is_mounted(path: &Path) -> bool {
-    is_mounted_with(path, &read_mount_points())
-}
-
-/// Returns true when the nearest mount point containing `path` is a mount
-/// inside a removable-media root (for example `/run/media/user/USB`).
-///
-/// Ancestor mounts such as `/run` (tmpfs) or the removable root itself
-/// (`/media`, `/mnt`, `/run/media`) are not enough: if a USB device is
-/// unmounted, the path is still under `/run` but the device is not mounted.
-fn is_mounted_with(path: &Path, mount_points: &[PathBuf]) -> bool {
-    let mut best: Option<&Path> = None;
-    for mp in mount_points {
-        if mp == Path::new("/") {
-            continue;
-        }
-        if path.starts_with(mp) && best.is_none_or(|b| mp.as_os_str().len() > b.as_os_str().len()) {
-            best = Some(mp);
-        }
-    }
-    best.is_some_and(is_removable_mount_point)
-}
-
 fn is_removable_mount_point(mp: &Path) -> bool {
     ["/media", "/mnt", "/run/media"].iter().any(|root| {
         let root = Path::new(root);
         mp.starts_with(root) && mp != root
     })
-}
-
-fn read_mount_points() -> Vec<PathBuf> {
-    let mut points = Vec::new();
-    let content = match fs::read_to_string("/proc/self/mountinfo") {
-        Ok(c) => c,
-        Err(_) => return points,
-    };
-    for line in content.lines() {
-        // mount point is field 5 (1-indexed), after optional fields.
-        // Format: mount_id parent_id major:minor root mount_point options optional... - fstype source super_options
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 5 {
-            continue;
-        }
-        let mp = decode_mount_point(fields[4]);
-        points.push(mp);
-    }
-    points
 }
 
 fn decode_mount_point(s: &str) -> PathBuf {
@@ -203,6 +296,16 @@ pub fn remove_thumbnail(thumb_path: &Path, cache_root: &Path) -> Result<bool> {
 
 /// Run a full sweep, returning the number of thumbnails removed.
 pub fn run(cfg: &crate::Config, dry_run: bool) -> Result<usize> {
+    let mounts = MountTable::read();
+    run_with_mounts(cfg, dry_run, &mounts, None)
+}
+
+pub(crate) fn run_with_mounts(
+    cfg: &crate::Config,
+    dry_run: bool,
+    mounts: &MountTable,
+    tracker: Option<&MountTracker>,
+) -> Result<usize> {
     let cache_root = &cfg.cache_dir;
     if !cache_root.is_dir() {
         debug!("cache dir does not exist: {}", cache_root.display());
@@ -213,7 +316,7 @@ pub fn run(cfg: &crate::Config, dry_run: bool) -> Result<usize> {
     for entry in entries {
         if let Some(uri) = &entry.original_uri {
             match uri::decode(uri) {
-                Ok(path) => match is_path_gone_safely(&path) {
+                Ok(path) => match is_path_gone_safely_with_mounts(&path, mounts, tracker) {
                     GoneStatus::Gone => {
                         if dry_run {
                             info!("Would remove thumbnail: {}", entry.path.display());
@@ -251,44 +354,88 @@ mod tests {
 
     #[test]
     fn mount_guard_ignores_parent_tmpfs() {
-        let mounts = vec![
-            PathBuf::from("/"),
-            PathBuf::from("/run"),
-            PathBuf::from("/run/media"),
-        ];
-        assert!(!is_mounted_with(
-            Path::new("/run/media/user/USB/file"),
-            &mounts
-        ));
+        let mounts = MountTable::from_points(&["/", "/run", "/run/media"]);
+        assert!(!mounts.is_removable_mounted(Path::new("/run/media/user/USB/file")));
     }
 
     #[test]
     fn mount_guard_accepts_device_mount() {
-        let mounts = vec![
-            PathBuf::from("/"),
-            PathBuf::from("/run"),
-            PathBuf::from("/run/media/user/USB"),
-        ];
-        assert!(is_mounted_with(
-            Path::new("/run/media/user/USB/file"),
-            &mounts
-        ));
+        let mounts = MountTable::from_points(&["/", "/run", "/run/media/user/USB"]);
+        assert!(mounts.is_removable_mounted(Path::new("/run/media/user/USB/file")));
     }
 
     #[test]
     fn mount_guard_ignores_removable_root_mount() {
-        let mounts = vec![PathBuf::from("/"), PathBuf::from("/mnt")];
-        assert!(!is_mounted_with(Path::new("/mnt/usb/file"), &mounts));
+        let mounts = MountTable::from_points(&["/", "/mnt"]);
+        assert!(!mounts.is_removable_mounted(Path::new("/mnt/usb/file")));
     }
 
     #[test]
     fn mount_guard_accepts_mnt_device() {
-        let mounts = vec![
-            PathBuf::from("/"),
-            PathBuf::from("/mnt"),
-            PathBuf::from("/mnt/usb"),
-        ];
-        assert!(is_mounted_with(Path::new("/mnt/usb/file"), &mounts));
+        let mounts = MountTable::from_points(&["/", "/mnt", "/mnt/usb"]);
+        assert!(mounts.is_removable_mounted(Path::new("/mnt/usb/file")));
+    }
+
+    #[test]
+    fn mount_table_parses_ids_and_escaped_points() {
+        let content = "\
+1 0 8:1 / / rw - ext4 /dev/sda1 rw
+2 1 8:2 / /home\\040user rw - ext4 /dev/sda2 rw
+";
+        let mounts = MountTable::parse(content);
+        assert_eq!(
+            mounts
+                .entry_at(Path::new("/home user"))
+                .map(|entry| entry.id),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn tracker_detects_disappeared_and_remounted_mounts() {
+        let mut tracker = MountTracker::default();
+        let initial = MountTable::from_entries(&[(1, "/"), (2, "/home")]);
+        tracker.refresh(&initial);
+
+        assert!(!tracker.has_missing_known_mount(Path::new("/home/user/file"), &initial));
+
+        let unmounted = MountTable::from_points(&["/"]);
+        assert!(tracker.has_missing_known_mount(Path::new("/home/user/file"), &unmounted));
+        assert!(!tracker.has_missing_known_mount(Path::new("/tmp/file"), &unmounted));
+
+        let remounted = MountTable::from_entries(&[(1, "/"), (3, "/home")]);
+        assert!(tracker.has_missing_known_mount(Path::new("/home/user/file"), &remounted));
+        tracker.refresh(&remounted);
+        assert!(!tracker.has_missing_known_mount(Path::new("/home/user/file"), &remounted));
+    }
+
+    #[test]
+    fn path_guard_returns_unknown_when_a_known_mount_disappears() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let temp_root = std::env::temp_dir();
+        let temp_point = temp_root.to_str().expect("temporary directory is UTF-8");
+        let missing = temp_root.join(format!(
+            "tpd-mount-guard-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mounted = MountTable::from_entries(&[(1, "/"), (2, temp_point)]);
+        let mut tracker = MountTracker::default();
+        tracker.refresh(&mounted);
+        assert_eq!(
+            is_path_gone_safely_with_mounts(&missing, &mounted, Some(&tracker)),
+            GoneStatus::Gone
+        );
+
+        let unmounted = MountTable::from_points(&["/"]);
+        assert_eq!(
+            is_path_gone_safely_with_mounts(&missing, &unmounted, Some(&tracker)),
+            GoneStatus::Unknown
+        );
     }
 
     #[test]

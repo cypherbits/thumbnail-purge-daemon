@@ -41,6 +41,43 @@ pub fn sweep_once(cfg: &Config, dry_run: bool) -> Result<usize> {
     sweep::run(cfg, dry_run)
 }
 
+/// Stateful sweep runner for long-running no-watch loops.
+///
+/// Keeps track of mounts observed during the session so a temporarily
+/// unavailable mount is not mistaken for deleted originals.
+pub struct SweepSession {
+    mounts: sweep::MountTable,
+    tracker: sweep::MountTracker,
+}
+
+impl SweepSession {
+    pub fn new() -> Self {
+        let mut session = Self {
+            mounts: sweep::MountTable::default(),
+            tracker: sweep::MountTracker::default(),
+        };
+        session.refresh();
+        session
+    }
+
+    fn refresh(&mut self) {
+        self.mounts = sweep::MountTable::read();
+        self.tracker.refresh(&self.mounts);
+    }
+
+    /// Run one sweep with the session's mount history.
+    pub fn run(&mut self, cfg: &Config, dry_run: bool) -> Result<usize> {
+        self.refresh();
+        sweep::run_with_mounts(cfg, dry_run, &self.mounts, Some(&self.tracker))
+    }
+}
+
+impl Default for SweepSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Read the Thumb::URI from a PNG thumbnail file.
 pub fn read_thumb_uri(path: &Path) -> Result<Option<String>> {
     cache::read_thumb_uri(path)
