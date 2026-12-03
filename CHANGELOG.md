@@ -1,3 +1,13 @@
+## v0.10.0 - 2026-12-03
+
+### Fixes
+- fix: make tree purges precise and mount-aware
+
+### Otros
+- docs: make .deb examples version-independent [skip ci]
+- docs: make .deb examples version-independent
+
+
 ## v0.9.0 - 2026-12-03
 
 ### Fixes
