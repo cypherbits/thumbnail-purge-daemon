@@ -19,9 +19,9 @@ Download the `.deb` for your architecture from the
 then install it with `apt` so dependencies are resolved:
 
 ```sh
-# Replace VERSION with the release you downloaded.
-VERSION=0.8.1
-sudo apt install "./thumbnail-purge-daemon_${VERSION}-1_amd64.deb"
+# Run this in the directory containing the downloaded .deb.
+DEB=$(ls -t thumbnail-purge-daemon_*.deb | head -1)
+sudo apt install "./$DEB"
 
 systemctl --user daemon-reload
 systemctl --user start thumbnail-purge-daemon.service
@@ -93,9 +93,9 @@ journalctl --user -u thumbnail-purge-daemon.service -f
 Install the new `.deb` and restart the user service:
 
 ```sh
-# Set VERSION to the release you downloaded.
-VERSION=0.8.2
-sudo apt install "./thumbnail-purge-daemon_${VERSION}-1_amd64.deb"
+# Run this in the directory containing the new .deb.
+DEB=$(ls -t thumbnail-purge-daemon_*.deb | head -1)
+sudo apt install "./$DEB"
 
 systemctl --user daemon-reload
 systemctl --user restart thumbnail-purge-daemon.service
