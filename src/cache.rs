@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use log::warn;
 use png::Decoder;
 use png::Limits;
 use std::fs;
@@ -65,6 +66,9 @@ pub struct ThumbFile {
 /// The sizes GNOME uses for thumbnails.
 pub const THUMBNAIL_SIZES: &[&str] = &["normal", "large", "x-large", "xx-large"];
 
+/// Maximum size of a thumbnail file the daemon will read.
+pub const MAX_THUMBNAIL_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Returns the list of cache directories to scan (size dirs + fail dir).
 pub fn cache_dirs(cache_root: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -118,8 +122,8 @@ pub fn read_thumb_uri(path: &Path) -> Result<Option<String>> {
     let file = fs::File::open(path).context("open thumbnail")?;
     let reader = BufReader::new(file);
     let limits = Limits {
-        bytes: 8 * 1024 * 1024,
-    }; // 8 MiB cap
+        bytes: MAX_THUMBNAIL_BYTES as usize,
+    };
     let decoder = Decoder::new_with_limits(reader, limits);
     let reader = decoder.read_info().context("read png info")?;
     let info = reader.info();
@@ -175,7 +179,7 @@ where
         if !is_thumbnail_filename(name) {
             continue;
         }
-        if meta.len() > 16 * 1024 * 1024 {
+        if meta.len() > MAX_THUMBNAIL_BYTES {
             continue;
         }
         visit(ThumbFile {
@@ -208,10 +212,16 @@ pub fn scan_single_dir(dir: &Path) -> Result<Vec<ThumbEntry>> {
 }
 
 /// Scan the cache directories for thumbnail entries.
+///
+/// A directory that cannot be read is skipped so the remaining directories
+/// can still be processed. Missing directories are already treated as empty.
 pub fn scan(cache_root: &Path) -> Result<Vec<ThumbEntry>> {
     let mut entries = Vec::new();
     for dir in cache_dirs(cache_root) {
-        entries.extend(scan_single_dir(&dir)?);
+        match scan_single_dir(&dir) {
+            Ok(mut found) => entries.append(&mut found),
+            Err(e) => warn!("could not scan {}: {}", dir.display(), e),
+        }
     }
     Ok(entries)
 }

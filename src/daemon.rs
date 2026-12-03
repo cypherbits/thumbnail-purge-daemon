@@ -129,11 +129,18 @@ impl Daemon {
 
     fn run_sweep_only(&mut self) {
         let interval = crate::effective_interval(self.interval);
+        if self.purge_on_start {
+            self.run_full_sweep_once();
+        }
         loop {
-            if let Err(e) = sweep::run(&self.cfg, self.dry_run) {
-                warn!("sweep error: {}", e);
-            }
             std::thread::sleep(Duration::from_secs(interval));
+            self.run_full_sweep_once();
+        }
+    }
+
+    fn run_full_sweep_once(&mut self) {
+        if let Err(e) = sweep::run(&self.cfg, self.dry_run) {
+            warn!("sweep error: {}", e);
         }
     }
 
@@ -479,27 +486,37 @@ impl Daemon {
         // The scanner skips symlinks; keep the event path consistent.
         let meta = match fs::symlink_metadata(thumb) {
             Ok(meta) => meta,
-            Err(_) => return,
+            Err(_) => {
+                // If the file disappeared or became inaccessible, do not keep
+                // an old mapping that could later delete an unrelated file.
+                self.remove_indexed_thumb(thumb, ws);
+                return;
+            }
         };
-        if !meta.is_file() {
-            // A thumbnail replaced by a symlink or directory is no longer a
-            // valid cache entry.
+        if !meta.is_file() || meta.len() > cache::MAX_THUMBNAIL_BYTES {
+            // A thumbnail replaced by a symlink, directory or oversized file
+            // is no longer a valid cache entry.
             self.remove_indexed_thumb(thumb, ws);
             return;
         }
         let fingerprint = cache::FileFingerprint::from_metadata(&meta);
-        // read uri
         let uri = match cache::read_thumb_uri(thumb) {
             Ok(Some(u)) => u,
-            Ok(None) => return,
-            Err(_) => return,
+            Ok(None) | Err(_) => {
+                self.remove_indexed_thumb(thumb, ws);
+                return;
+            }
         };
         let orig = match uri::decode(&uri) {
             Ok(p) => p,
-            Err(_) => return,
+            Err(_) => {
+                self.remove_indexed_thumb(thumb, ws);
+                return;
+            }
         };
         // check gone
         if sweep::is_path_gone_safely(&orig) == sweep::GoneStatus::Gone {
+            self.remove_indexed_thumb(thumb, ws);
             self.remove_orphan_thumbnail(thumb);
             return;
         }
@@ -510,6 +527,7 @@ impl Daemon {
         // Re-check after installing the watch: the original could have been
         // deleted in the window between the first check and ws.add().
         if sweep::is_path_gone_safely(&orig) == sweep::GoneStatus::Gone {
+            self.remove_indexed_thumb(thumb, ws);
             self.remove_orphan_thumbnail(thumb);
             if let Some(p) = &parent {
                 if !self.dir_refcount.contains_key(p) {
@@ -718,7 +736,7 @@ mod tests {
         WatchSet::new(RecommendedWatcher::new(tx, watcher_config()).unwrap())
     }
 
-    fn write_png(path: &Path, uri: &str) {
+    fn write_png_contents(path: &Path, uri: Option<&str>) {
         use png::Encoder;
 
         if let Some(parent) = path.parent() {
@@ -729,12 +747,22 @@ mod tests {
         let mut encoder = Encoder::new(writer, 1, 1);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .add_text_chunk("Thumb::URI".to_string(), uri.to_string())
-            .unwrap();
+        if let Some(uri) = uri {
+            encoder
+                .add_text_chunk("Thumb::URI".to_string(), uri.to_string())
+                .unwrap();
+        }
         let mut png_writer = encoder.write_header().unwrap();
         png_writer.write_image_data(&[0, 0, 0, 0]).unwrap();
         png_writer.finish().unwrap();
+    }
+
+    fn write_png(path: &Path, uri: &str) {
+        write_png_contents(path, Some(uri));
+    }
+
+    fn write_png_without_uri(path: &Path) {
+        write_png_contents(path, None);
     }
 
     #[test]
@@ -911,6 +939,141 @@ mod tests {
         assert!(daemon.index.is_empty());
         assert!(daemon.thumb_to_original.is_empty());
         assert!(link.exists());
+    }
+
+    #[test]
+    fn upsert_removes_mapping_when_uri_disappears() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", original.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        daemon.initial_scan(&mut ws, true);
+        assert_eq!(daemon.index.get(&original).map(Vec::len), Some(1));
+
+        write_png_without_uri(&thumb);
+        daemon.upsert_thumbnail(&thumb, &mut ws);
+
+        assert!(daemon.index.is_empty());
+        assert!(daemon.thumb_to_original.is_empty());
+        assert!(thumb.exists());
+    }
+
+    #[test]
+    fn upsert_removes_mapping_and_thumbnail_when_original_is_gone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", original.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        daemon.initial_scan(&mut ws, true);
+
+        write_png(
+            &thumb,
+            &format!("file://{}", tmp.path().join("missing").display()),
+        );
+        daemon.upsert_thumbnail(&thumb, &mut ws);
+
+        assert!(!thumb.exists());
+        assert!(daemon.index.is_empty());
+        assert!(daemon.thumb_to_original.is_empty());
+    }
+
+    #[test]
+    fn upsert_removes_mapping_for_unreadable_or_missing_thumbnail() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", original.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        daemon.initial_scan(&mut ws, true);
+
+        // Invalid PNG: read_thumb_uri returns an error.
+        fs::write(&thumb, b"not a png").unwrap();
+        daemon.upsert_thumbnail(&thumb, &mut ws);
+        assert!(daemon.index.is_empty());
+        assert!(thumb.exists());
+
+        // Re-index, then remove the file entirely: symlink_metadata fails.
+        write_png(&thumb, &format!("file://{}", original.display()));
+        daemon.upsert_thumbnail(&thumb, &mut ws);
+        assert_eq!(daemon.index.get(&original).map(Vec::len), Some(1));
+        fs::remove_file(&thumb).unwrap();
+        daemon.upsert_thumbnail(&thumb, &mut ws);
+        assert!(daemon.index.is_empty());
+        assert!(daemon.thumb_to_original.is_empty());
+    }
+
+    #[test]
+    fn upsert_removes_mapping_for_oversized_thumbnail() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache = tmp.path().join("cache").join("thumbnails");
+        let normal = cache.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        let original = tmp.path().join("original.txt");
+        fs::write(&original, b"x").unwrap();
+        let thumb = normal.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+        write_png(&thumb, &format!("file://{}", original.display()));
+
+        let mut daemon = Daemon::new(
+            Config {
+                cache_dir: cache.clone(),
+            },
+            false,
+            false,
+            60,
+        );
+        let mut ws = test_watch_set();
+        daemon.initial_scan(&mut ws, true);
+        assert_eq!(daemon.index.get(&original).map(Vec::len), Some(1));
+
+        let file = fs::File::create(&thumb).unwrap();
+        file.set_len(cache::MAX_THUMBNAIL_BYTES + 1).unwrap();
+        drop(file);
+        daemon.upsert_thumbnail(&thumb, &mut ws);
+
+        assert!(daemon.index.is_empty());
+        assert!(daemon.thumb_to_original.is_empty());
+        assert!(thumb.exists());
     }
 
     #[test]
