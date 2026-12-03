@@ -133,6 +133,37 @@ fn sweep_handles_all_sizes_and_fail() {
 }
 
 #[test]
+fn sweep_continues_when_a_directory_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root can read a 000 directory, so the scenario cannot be reproduced.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let cache = cache_root(&tmp);
+    let normal = cache.join("normal");
+    let large = cache.join("large");
+    fs::create_dir_all(&normal).unwrap();
+    fs::create_dir_all(&large).unwrap();
+    let orphan = tmp.path().join("missing.txt");
+    let uri = format!("file://{}", orphan.display());
+    let thumb = normal.join("deadbeefdeadbeefdeadbeefdeadbeef.png");
+    make_png_with_uri(&thumb, &uri);
+
+    fs::set_permissions(&large, fs::Permissions::from_mode(0o000)).unwrap();
+    let cfg = tpd::Config {
+        cache_dir: cache.clone(),
+    };
+    let result = tpd::sweep_once(&cfg, false);
+    fs::set_permissions(&large, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert_eq!(result.unwrap(), 1);
+    assert!(!thumb.exists());
+}
+
+#[test]
 fn sweep_skips_missing_uri() {
     let tmp = TempDir::new().unwrap();
     let cache = cache_root(&tmp);
