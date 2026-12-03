@@ -1,3 +1,12 @@
+## v0.9.0 - 2026-12-03
+
+### Fixes
+- fix: harden thumbnail indexing and sweeps
+
+### Otros
+- docs: complete install, upgrade and uninstall instructions
+
+
 ## v0.8.1 - 2026-12-02
 
 ### Fixes
