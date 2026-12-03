@@ -8,8 +8,9 @@ use notify::event::{AccessKind, AccessMode, ModifyKind, RemoveKind};
 use notify::{
     Config as NotifyConfig, Event, EventKind, EventKindMask, RecommendedWatcher, Watcher,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant};
 /// milliseconds later. Waiting briefly lets the daemon read the finished file
 /// once instead of parsing an incomplete PNG on `Create` and again on close.
 const UPSERT_DEBOUNCE: Duration = Duration::from_millis(200);
+const TREE_PURGE_DEBOUNCE: Duration = Duration::from_millis(100);
+const MOUNT_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 struct ThumbRecord {
@@ -34,10 +37,17 @@ pub struct Daemon {
     index: HashMap<PathBuf, Vec<PathBuf>>,
     // thumbnail path -> original path and last-seen metadata
     thumb_to_original: HashMap<PathBuf, ThumbRecord>,
-    // refcount of original parent dirs
-    dir_refcount: HashMap<PathBuf, usize>,
+    // refcount of original parent dirs; ordered so prefix queries are cheap
+    dir_refcount: BTreeMap<PathBuf, usize>,
     // thumbnail path -> deadline for a deferred Create upsert
     pending_upserts: HashMap<PathBuf, Instant>,
+    // directory prefixes waiting for one batched tree purge
+    pending_tree_purges: HashSet<PathBuf>,
+    tree_purge_deadline: Option<Instant>,
+    // Mount state used to avoid treating an unavailable mount as a deletion.
+    mount_table: sweep::MountTable,
+    mount_tracker: sweep::MountTracker,
+    last_mount_refresh: Instant,
 }
 
 impl Daemon {
@@ -49,9 +59,24 @@ impl Daemon {
             interval,
             index: HashMap::new(),
             thumb_to_original: HashMap::new(),
-            dir_refcount: HashMap::new(),
+            dir_refcount: BTreeMap::new(),
             pending_upserts: HashMap::new(),
+            pending_tree_purges: HashSet::new(),
+            tree_purge_deadline: None,
+            mount_table: sweep::MountTable::default(),
+            mount_tracker: sweep::MountTracker::default(),
+            last_mount_refresh: Instant::now(),
         }
+    }
+
+    fn refresh_mounts(&mut self) {
+        self.mount_table = sweep::MountTable::read();
+        self.mount_tracker.refresh(&self.mount_table);
+        self.last_mount_refresh = Instant::now();
+    }
+
+    fn path_gone_safely(&self, path: &Path) -> sweep::GoneStatus {
+        sweep::is_path_gone_safely_with_mounts(path, &self.mount_table, Some(&self.mount_tracker))
     }
 
     /// Run the daemon event loop.
@@ -76,7 +101,8 @@ impl Daemon {
         // 1. Add cache dir watches first
         self.add_cache_watches(&mut watch_set);
 
-        // 2. Initial scan (builds index, adds parent dir watches, optionally purges)
+        // 2. Record current mounts before building the index, then scan.
+        self.refresh_mounts();
         self.initial_scan(&mut watch_set, self.purge_on_start);
 
         // 3. Event loop
@@ -84,17 +110,20 @@ impl Daemon {
 
         loop {
             let now = Instant::now();
+            self.flush_pending_tree_purges(&mut watch_set, now);
             self.flush_pending_upserts(&mut watch_set, now);
             if now >= next_sweep {
                 self.run_sweep(&mut watch_set);
                 next_sweep = Instant::now() + interval;
             }
-            let deadline = self
-                .pending_upserts
-                .values()
-                .min()
-                .copied()
-                .map_or(next_sweep, |pending| pending.min(next_sweep));
+
+            let mut deadline = next_sweep;
+            if let Some(pending) = self.pending_upserts.values().min().copied() {
+                deadline = deadline.min(pending);
+            }
+            if let Some(pending) = self.tree_purge_deadline {
+                deadline = deadline.min(pending);
+            }
             let timeout = deadline
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1));
@@ -127,8 +156,38 @@ impl Daemon {
         }
     }
 
+    fn flush_pending_tree_purges(&mut self, ws: &mut WatchSet, now: Instant) {
+        let Some(deadline) = self.tree_purge_deadline else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        self.tree_purge_deadline = None;
+
+        let pending = std::mem::take(&mut self.pending_tree_purges);
+        let mut prefixes: Vec<PathBuf> = pending.into_iter().collect();
+        prefixes.sort_by_key(|path| path.as_os_str().len());
+
+        // Keep only the outermost prefixes so the index is scanned once.
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for prefix in prefixes {
+            if !roots.iter().any(|root| prefix.starts_with(root)) {
+                roots.push(prefix);
+            }
+        }
+
+        // A directory may have been recreated during the debounce window.
+        roots.retain(|prefix| self.path_gone_safely(prefix) == sweep::GoneStatus::Gone);
+        if roots.is_empty() {
+            return;
+        }
+        self.purge_original_prefixes(&roots, ws);
+    }
+
     fn run_sweep_only(&mut self) {
         let interval = crate::effective_interval(self.interval);
+        self.refresh_mounts();
         if self.purge_on_start {
             self.run_full_sweep_once();
         }
@@ -139,7 +198,13 @@ impl Daemon {
     }
 
     fn run_full_sweep_once(&mut self) {
-        if let Err(e) = sweep::run(&self.cfg, self.dry_run) {
+        self.refresh_mounts();
+        if let Err(e) = sweep::run_with_mounts(
+            &self.cfg,
+            self.dry_run,
+            &self.mount_table,
+            Some(&self.mount_tracker),
+        ) {
             warn!("sweep error: {}", e);
         }
     }
@@ -229,7 +294,7 @@ impl Daemon {
                     return;
                 }
             };
-            match sweep::is_path_gone_safely(&orig) {
+            match self.path_gone_safely(&orig) {
                 sweep::GoneStatus::Gone => {
                     self.remove_indexed_thumb(&path, ws);
                     if purge {
@@ -380,10 +445,16 @@ impl Daemon {
     }
 
     fn handle_event(&mut self, ws: &mut WatchSet, event: &Event) {
+        if self.last_mount_refresh.elapsed() >= MOUNT_REFRESH_INTERVAL {
+            self.refresh_mounts();
+        }
+
         // Overflow / rescan. The sweep below scans every cache directory, so
         // pending Create events are already covered.
         if event.need_rescan() {
             self.pending_upserts.clear();
+            self.pending_tree_purges.clear();
+            self.tree_purge_deadline = None;
             self.run_sweep(ws);
             return;
         }
@@ -515,7 +586,7 @@ impl Daemon {
             }
         };
         // check gone
-        if sweep::is_path_gone_safely(&orig) == sweep::GoneStatus::Gone {
+        if self.path_gone_safely(&orig) == sweep::GoneStatus::Gone {
             self.remove_indexed_thumb(thumb, ws);
             self.remove_orphan_thumbnail(thumb);
             return;
@@ -526,7 +597,7 @@ impl Daemon {
         }
         // Re-check after installing the watch: the original could have been
         // deleted in the window between the first check and ws.add().
-        if sweep::is_path_gone_safely(&orig) == sweep::GoneStatus::Gone {
+        if self.path_gone_safely(&orig) == sweep::GoneStatus::Gone {
             self.remove_indexed_thumb(thumb, ws);
             self.remove_orphan_thumbnail(thumb);
             if let Some(p) = &parent {
@@ -556,24 +627,34 @@ impl Daemon {
     fn handle_original_event(&mut self, ws: &mut WatchSet, path: &Path, kind: &EventKind) {
         match kind {
             EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) => {
-                self.purge_original(path, ws);
+                let gone = self.purge_original(path, ws);
                 // A rename or a folder removal can take nested original
                 // parents with it. File removals only need the exact purge
                 // above, which keeps bulk file deletes cheap.
                 let may_be_dir = !matches!(kind, EventKind::Remove(RemoveKind::File));
-                if may_be_dir && self.dir_refcount.keys().any(|p| p.starts_with(path)) {
-                    self.purge_original_tree(path, ws);
+                if gone && may_be_dir && self.has_watched_under(path) {
+                    self.pending_tree_purges.insert(path.to_path_buf());
+                    self.tree_purge_deadline = Some(Instant::now() + TREE_PURGE_DEBOUNCE);
                 }
             }
             _ => {}
         }
     }
 
-    fn purge_original(&mut self, path: &Path, ws: &mut WatchSet) {
-        if sweep::is_path_gone_safely(path) != sweep::GoneStatus::Gone {
-            return;
+    fn has_watched_under(&self, prefix: &Path) -> bool {
+        let prefix_bytes = prefix.as_os_str().as_bytes();
+        self.dir_refcount
+            .range(prefix.to_path_buf()..)
+            .take_while(|(path, _)| path.as_os_str().as_bytes().starts_with(prefix_bytes))
+            .any(|(path, _)| path.starts_with(prefix))
+    }
+
+    fn purge_original(&mut self, path: &Path, ws: &mut WatchSet) -> bool {
+        if self.path_gone_safely(path) != sweep::GoneStatus::Gone {
+            return false;
         }
         self.purge_original_known_gone(path, ws);
+        true
     }
 
     fn purge_original_known_gone(&mut self, path: &Path, ws: &mut WatchSet) {
@@ -593,19 +674,27 @@ impl Daemon {
         }
     }
 
-    fn purge_original_tree(&mut self, prefix: &Path, ws: &mut WatchSet) {
+    fn purge_original_prefixes(&mut self, prefixes: &[PathBuf], ws: &mut WatchSet) {
+        // The caller has already established that every prefix is gone, so
+        // every indexed path below one of them is stale. Avoid one stat per
+        // original.
         let originals: Vec<PathBuf> = self
             .index
             .keys()
-            .filter(|p| p.starts_with(prefix))
+            .filter(|path| {
+                prefixes
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix.as_path()))
+            })
             .cloned()
             .collect();
         for orig in originals {
-            self.purge_original(&orig, ws);
+            self.purge_original_known_gone(&orig, ws);
         }
     }
 
     fn run_sweep(&mut self, ws: &mut WatchSet) {
+        self.refresh_mounts();
         let root = self.cache_root();
         if !root.is_dir() {
             // The cache can be temporarily unavailable (network home,
@@ -620,6 +709,11 @@ impl Daemon {
             ws.sync(&desired);
             return;
         }
+
+        // The sweep verifies every indexed original, so deferred tree purges
+        // are redundant now.
+        self.pending_tree_purges.clear();
+        self.tree_purge_deadline = None;
 
         // Reconcile directory by directory. A directory that cannot be read
         // keeps its existing entries; this is safer than dropping the whole
@@ -660,7 +754,7 @@ impl Daemon {
         // point to it.
         let originals: Vec<PathBuf> = self.index.keys().cloned().collect();
         for orig in originals {
-            if sweep::is_path_gone_safely(&orig) == sweep::GoneStatus::Gone {
+            if self.path_gone_safely(&orig) == sweep::GoneStatus::Gone {
                 self.purge_original_known_gone(&orig, ws);
             }
         }
@@ -1353,7 +1447,107 @@ mod tests {
     }
 
     #[test]
-    fn purge_original_tree_removes_nested_entries() {
+    fn has_watched_under_uses_component_boundaries() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("root");
+        let cfg = Config {
+            cache_dir: tmp.path().join("cache"),
+        };
+        let mut daemon = Daemon::new(cfg, false, false, 60);
+        let fp = cache::FileFingerprint::zero();
+
+        daemon.index_insert(base.join("a/bc/file"), tmp.path().join("one.png"), fp);
+        assert!(!daemon.has_watched_under(&base.join("a/b")));
+
+        daemon.index_insert(base.join("a/b/c/file"), tmp.path().join("two.png"), fp);
+        assert!(daemon.has_watched_under(&base.join("a/b")));
+        assert!(daemon.has_watched_under(&base.join("a/b/c")));
+        assert!(!daemon.has_watched_under(&base.join("a/bx")));
+    }
+
+    #[test]
+    fn existing_rename_destination_does_not_purge_nested_entries() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("root");
+        fs::create_dir_all(&base).unwrap();
+        let original = base.join("a/file");
+        let cfg = Config {
+            cache_dir: tmp.path().join("cache"),
+        };
+        let mut daemon = Daemon::new(cfg, false, false, 60);
+        let fp = cache::FileFingerprint::zero();
+        daemon.index_insert(original.clone(), tmp.path().join("thumb.png"), fp);
+        let mut ws = test_watch_set();
+
+        daemon.handle_original_event(
+            &mut ws,
+            &base,
+            &EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+        );
+
+        assert!(daemon.index.contains_key(&original));
+        assert!(daemon.dir_refcount.contains_key(&base.join("a")));
+    }
+
+    #[test]
+    fn directory_removal_purges_nested_without_requiring_children_to_exist() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("root");
+        fs::create_dir_all(&base).unwrap();
+        let nested = base.join("a/file");
+        let sibling = tmp.path().join("sibling/file");
+        let cfg = Config {
+            cache_dir: tmp.path().join("cache"),
+        };
+        let mut daemon = Daemon::new(cfg, false, false, 60);
+        let fp = cache::FileFingerprint::zero();
+        daemon.index_insert(nested.clone(), tmp.path().join("one.png"), fp);
+        daemon.index_insert(sibling.clone(), tmp.path().join("two.png"), fp);
+        let mut ws = test_watch_set();
+
+        fs::remove_dir(&base).unwrap();
+        daemon.handle_original_event(&mut ws, &base, &EventKind::Remove(RemoveKind::Folder));
+        assert!(daemon.pending_tree_purges.contains(&base));
+
+        daemon.flush_pending_tree_purges(
+            &mut ws,
+            Instant::now() + TREE_PURGE_DEBOUNCE + Duration::from_millis(1),
+        );
+
+        assert!(!daemon.index.contains_key(&nested));
+        assert!(daemon.index.contains_key(&sibling));
+        assert!(!daemon.dir_refcount.contains_key(&base.join("a")));
+    }
+
+    #[test]
+    fn pending_tree_purge_skips_a_recreated_prefix() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("root");
+        fs::create_dir_all(&base).unwrap();
+        let nested = base.join("a/file");
+        let cfg = Config {
+            cache_dir: tmp.path().join("cache"),
+        };
+        let mut daemon = Daemon::new(cfg, false, false, 60);
+        let fp = cache::FileFingerprint::zero();
+        daemon.index_insert(nested.clone(), tmp.path().join("thumb.png"), fp);
+        let mut ws = test_watch_set();
+
+        fs::remove_dir(&base).unwrap();
+        daemon.handle_original_event(&mut ws, &base, &EventKind::Remove(RemoveKind::Folder));
+        fs::create_dir_all(&base).unwrap();
+
+        daemon.flush_pending_tree_purges(
+            &mut ws,
+            Instant::now() + TREE_PURGE_DEBOUNCE + Duration::from_millis(1),
+        );
+
+        assert!(daemon.index.contains_key(&nested));
+        assert!(daemon.dir_refcount.contains_key(&base.join("a")));
+    }
+
+    #[test]
+    fn purge_original_prefixes_removes_nested_entries() {
         let tmp = tempfile::TempDir::new().unwrap();
         let cache = tmp.path().join("cache");
         let cfg = Config { cache_dir: cache };
@@ -1371,7 +1565,7 @@ mod tests {
         let (tx, _rx) = channel();
         let watcher = RecommendedWatcher::new(tx, watcher_config()).unwrap();
         let mut ws = WatchSet::new(watcher);
-        daemon.purge_original_tree(&top, &mut ws);
+        daemon.purge_original_prefixes(&[top], &mut ws);
 
         assert!(daemon.index.is_empty());
         assert!(daemon.thumb_to_original.is_empty());

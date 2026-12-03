@@ -118,15 +118,16 @@ fn main() -> Result<()> {
         }
     };
 
-    // If no-watch, fall back to simple loop
+    // If no-watch, fall back to a stateful sweep loop.
     if args.no_watch {
         let interval = tpd::effective_interval(args.interval);
         info!(
             "Thumbnail purge daemon running (sweep only, interval {}s)",
             interval
         );
+        let mut session = tpd::SweepSession::new();
         if args.purge_on_start {
-            match tpd::sweep_once(&cfg, args.dry_run) {
+            match session.run(&cfg, args.dry_run) {
                 Ok(n) if args.dry_run => info!("Would remove {} thumbnail(s) at startup", n),
                 Ok(n) => info!("Initial sweep removed {} thumbnail(s)", n),
                 Err(e) => warn!("Initial sweep error: {}", e),
@@ -134,7 +135,7 @@ fn main() -> Result<()> {
         }
         loop {
             std::thread::sleep(std::time::Duration::from_secs(interval));
-            match tpd::sweep_once(&cfg, args.dry_run) {
+            match session.run(&cfg, args.dry_run) {
                 Ok(n) if n > 0 && args.dry_run => info!("Would remove {} thumbnail(s)", n),
                 Ok(n) if n > 0 => info!("Sweep removed {} thumbnail(s)", n),
                 Ok(_) => {}

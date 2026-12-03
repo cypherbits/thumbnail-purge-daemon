@@ -76,6 +76,11 @@ thumbnail-purge-daemon --dry-run --once
 
 Logs go to stderr at `info` level by default. Use `RUST_LOG=debug` for more detail.
 
+The running daemon remembers the mounts it has seen. If a mount disappears,
+it treats originals under it as temporarily unavailable instead of deleted.
+A one-shot `--once` run has no mount history and only applies the
+removable-media guard.
+
 ## Service management
 
 ```sh
